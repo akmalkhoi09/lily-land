@@ -1,5 +1,4 @@
 use super::dcomp::DCompContext;
-use super::flyout::FlyoutKind;
 use super::renderer::{
     color, inset, ACCENT_AMBER, BORDER_GLASS_RIM, BORDER_GLASS_RIM_ALPHA,
     BORDER_GLASS_TOP_SHEEN_ALPHA, BORDER_HAIRLINE, SURFACE_BASE, SURFACE_ELEVATED,
@@ -75,6 +74,7 @@ const ACCENT_EMERALD: u32 = 0x34D399;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusPart {
+    TrayOverflow,
     Wifi,
     Bluetooth,
     Volume,
@@ -445,7 +445,7 @@ pub fn poll_edge_reveal() {
                         dw.render_now();
                     }
                 } else {
-                    if super::flyout::is_open() {
+                    if is_native_tray_popup_open() {
                         dw.leave_hide_ticks = 0;
                         return;
                     }
@@ -664,10 +664,16 @@ impl DockWindow {
         let cy = (rect.top + rect.bottom) * 0.5;
         let has_bat = self.controls.battery_pct.is_some();
 
-        let wifi_r = D2D_RECT_F {
+        let ov_r = D2D_RECT_F {
             left: rect.left + 8.0,
             top: rect.top + 10.0,
-            right: rect.left + 34.0,
+            right: rect.left + 30.0,
+            bottom: rect.bottom - 10.0,
+        };
+        let wifi_r = D2D_RECT_F {
+            left: ov_r.right + 2.0,
+            top: rect.top + 10.0,
+            right: ov_r.right + 28.0,
             bottom: rect.bottom - 10.0,
         };
         let bt_r = D2D_RECT_F {
@@ -686,6 +692,7 @@ impl DockWindow {
         // Soft hover highlight behind the active status icon/slot.
         if let Some(hp) = self.hovered_status {
             let hr = match hp {
+                StatusPart::TrayOverflow => Some(ov_r),
                 StatusPart::Wifi => Some(wifi_r),
                 StatusPart::Bluetooth => Some(bt_r),
                 StatusPart::Volume => Some(vol_r),
@@ -714,6 +721,10 @@ impl DockWindow {
                 );
             }
         }
+
+        // Hidden tray overflow chevron (^).
+        draw_chevron_up_icon(ctx, (ov_r.left + ov_r.right) * 0.5, cy, brush);
+        hits.push((ov_r, StatusPart::TrayOverflow));
 
         // Wi-Fi SF-Symbol vector icon.
         let wifi_off = !self.controls.wifi_enabled
@@ -864,6 +875,7 @@ impl DockWindow {
 
     fn status_tooltip(&self, part: StatusPart) -> (String, D2D_RECT_F) {
         let text = match part {
+            StatusPart::TrayOverflow => "Ikon tersembunyi".to_string(),
             StatusPart::Wifi => {
                 if !self.controls.wifi_enabled {
                     "Wi-Fi: Mati".to_string()
@@ -1362,6 +1374,47 @@ unsafe fn draw_macos_builtin_icon(
     }
 }
 
+unsafe fn draw_chevron_up_icon(
+    ctx: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    brush: &ID2D1SolidColorBrush,
+) {
+    brush.SetColor(&color(TEXT_PRIMARY, 0.85));
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx - 4.2, y: cy + 2.2 },
+        D2D_POINT_2F { x: cx, y: cy - 2.3 },
+        brush,
+        1.5,
+        None,
+    );
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx, y: cy - 2.3 },
+        D2D_POINT_2F { x: cx + 4.2, y: cy + 2.2 },
+        brush,
+        1.5,
+        None,
+    );
+}
+
+fn is_native_tray_popup_open() -> bool {
+    let qs_cls = wide("ControlCenterWindow");
+    let ov_cls = wide("TopLevelWindowForOverflowXamlIsland");
+    unsafe {
+        for cls in [qs_cls.as_ptr(), ov_cls.as_ptr()] {
+            if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
+                PCWSTR(cls),
+                PCWSTR::null(),
+            ) {
+                if !h.0.is_null() && IsWindowVisible(h).as_bool() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 unsafe fn draw_wifi_icon(
     ctx: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
@@ -1661,11 +1714,6 @@ enum LeftClickPlan {
         scale: f32,
     },
     StatusOpenTab(ExpandedTab),
-    StatusFlyout {
-        kind: FlyoutKind,
-        anchor_x_screen: i32,
-        dock_top_screen: i32,
-    },
     StatusCmd(ControlCommand),
     None,
 }
@@ -2002,34 +2050,16 @@ unsafe extern "system" fn dock_wnd_proc(
                         }
                     }
                 } else if let Some(sp) = hit_status_part(&dw.status_hits, lx, ly) {
-                    let slot_rect = dw
-                        .status_hits
-                        .iter()
-                        .find(|(_, p)| *p == sp)
-                        .map(|(r, _)| *r)
-                        .unwrap_or(dw.last_status_rect);
-                    let mut anchor = POINT {
-                        x: (((slot_rect.left + slot_rect.right) * 0.5) * dw.scale).round() as i32,
-                        y: (dw.last_status_rect.top * dw.scale).round() as i32,
-                    };
-                    let _ = ClientToScreen(hwnd, &mut anchor);
                     let plan = match sp {
-                        StatusPart::Wifi => LeftClickPlan::StatusFlyout {
-                            kind: FlyoutKind::Wifi,
-                            anchor_x_screen: anchor.x,
-                            dock_top_screen: anchor.y,
-                        },
-                        StatusPart::Bluetooth => LeftClickPlan::StatusFlyout {
-                            kind: FlyoutKind::Bluetooth,
-                            anchor_x_screen: anchor.x,
-                            dock_top_screen: anchor.y,
-                        },
-                        StatusPart::Volume => LeftClickPlan::StatusFlyout {
-                            kind: FlyoutKind::Volume,
-                            anchor_x_screen: anchor.x,
-                            dock_top_screen: anchor.y,
-                        },
-                        StatusPart::Battery => LeftClickPlan::StatusCmd(ControlCommand::OpenPower),
+                        StatusPart::TrayOverflow => {
+                            LeftClickPlan::StatusCmd(ControlCommand::ToggleTrayOverflow)
+                        }
+                        StatusPart::Wifi
+                        | StatusPart::Bluetooth
+                        | StatusPart::Volume
+                        | StatusPart::Battery => {
+                            LeftClickPlan::StatusCmd(ControlCommand::ToggleQuickSettings)
+                        }
                         StatusPart::Clock => LeftClickPlan::StatusOpenTab(ExpandedTab::Calendar),
                     };
                     return (plan, Some(dw.app_tx.clone()));
@@ -2062,13 +2092,6 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(tx) = app_tx {
                         let _ = tx.send(AppEvent::OpenIslandTab(tab));
                     }
-                }
-                LeftClickPlan::StatusFlyout {
-                    kind,
-                    anchor_x_screen,
-                    dock_top_screen,
-                } => {
-                    super::flyout::toggle_flyout(kind, anchor_x_screen, dock_top_screen);
                 }
                 LeftClickPlan::StatusCmd(cmd) => {
                     if let Some(tx) = app_tx {
@@ -2106,9 +2129,10 @@ unsafe extern "system" fn dock_wnd_proc(
                     }
                 } else if let Some(sp) = hit_status_part(&dw.status_hits, lx, ly) {
                     let cmd = match sp {
-                        StatusPart::Wifi => Some(ControlCommand::OpenWifi),
-                        StatusPart::Bluetooth => Some(ControlCommand::OpenBluetooth),
+                        StatusPart::Wifi => Some(ControlCommand::OpenQuickWifi),
+                        StatusPart::Bluetooth => Some(ControlCommand::OpenQuickBluetooth),
                         StatusPart::Volume => Some(ControlCommand::ToggleMute),
+                        StatusPart::Battery => Some(ControlCommand::OpenPower),
                         _ => None,
                     };
                     if let Some(c) = cmd {

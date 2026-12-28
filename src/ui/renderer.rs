@@ -778,11 +778,8 @@ impl IslandRenderer {
                 let snippet: String = text.lines().take(3).collect::<Vec<_>>().join(" / ");
                 self.draw_text(ctx, &snippet, &self.fmt_lyric_wrap, D2D_RECT_F { top: lyrics_top, bottom: body.bottom - 26.0, ..body }, brush, TEXT_SECONDARY);
             }
-            LyricsState::NotFound => {
-                self.draw_text(ctx, "Lirik tidak ditemukan untuk lagu ini.", &self.fmt_meta_center, D2D_RECT_F { top: lyrics_top, bottom: lyrics_top + 28.0, ..body }, brush, TEXT_MUTED);
-            }
-            LyricsState::Error(err) => {
-                self.draw_text(ctx, &format!("Lirik gagal dimuat: {err}"), &self.fmt_lyric_wrap, D2D_RECT_F { top: lyrics_top, bottom: body.bottom - 26.0, ..body }, brush, TEXT_ERROR);
+            LyricsState::NotFound | LyricsState::Error(_) => {
+                self.draw_text(ctx, "Lirik tidak ditemukan", &self.fmt_meta_center, D2D_RECT_F { top: lyrics_top, bottom: lyrics_top + 28.0, ..body }, brush, TEXT_MUTED);
             }
             LyricsState::Idle => {}
         }

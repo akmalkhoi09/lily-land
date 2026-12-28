@@ -595,6 +595,8 @@ fn scan_running_windows() -> (Vec<(String, isize, String)>, Option<String>, Opti
                     | "LilyLandIsland"
                     | "LilyLandDashboard"
                     | "LilyLandDock"
+                    | "ControlCenterWindow"
+                    | "TopLevelWindowForOverflowXamlIsland"
                     | "Windows.UI.Core.CoreWindow"
             ) {
                 return BOOL(1);

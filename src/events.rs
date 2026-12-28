@@ -93,7 +93,6 @@ pub enum AppEvent {
         tz_hours: i32,
     },
     ControlsUpdated(ControlsSnapshot),
-    FlyoutDataUpdated(crate::services::controls::FlyoutData),
     NotificationAccessChanged(NotificationAccessState),
     NotificationReceived(NotificationItem),
     FullscreenChanged(bool),

@@ -88,6 +88,8 @@ fn is_shell_or_self(cls: &str) -> bool {
             | "LilyLandIsland"
             | "LilyLandDashboard"
             | "LilyLandDock"
+            | "ControlCenterWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
     )
 }
 
