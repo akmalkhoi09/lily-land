@@ -50,22 +50,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
-// Warm alabaster palette (WCAG 2.x checked by unit test at bottom of file).
-pub const DASH_BG: u32 = 0xF7F6F2;
-pub const DASH_SIDEBAR: u32 = 0xEFEEE9;
+// Clearday palette from DESIGN.md (WCAG 2.x checked by unit test at bottom of file).
+pub const DASH_BG: u32 = 0xFCFCFE;
+pub const DASH_SIDEBAR: u32 = 0xEEF2F8;
 pub const DASH_CARD: u32 = 0xFFFFFF;
-pub const DASH_BORDER: u32 = 0xE2E0D8;
-pub const DASH_CONTROL_BORDER: u32 = 0x87847B;
-pub const DASH_INK: u32 = 0x141413;
-pub const DASH_INK_ON_DARK: u32 = 0xFAF9F6;
-pub const DASH_INK_SECONDARY: u32 = 0x52504A;
-pub const DASH_INK_MUTED: u32 = 0x636059;
-pub const DASH_ACCENT_EMERALD: u32 = 0x0F766E;
+pub const DASH_BORDER: u32 = 0xE3E7EF;
+pub const DASH_CONTROL_BORDER: u32 = 0x7C8799;
+pub const DASH_INK: u32 = 0x0B1220;
+pub const DASH_INK_ON_DARK: u32 = 0xFFFFFF;
+pub const DASH_INK_SECONDARY: u32 = 0x5A6475;
+pub const DASH_INK_MUTED: u32 = 0x5A6475;
+pub const DASH_PRIMARY: u32 = 0x1257E3;
+pub const DASH_TINT: u32 = 0xDCEBFD;
+pub const DASH_SUCCESS: u32 = 0x176B39;
 pub const DASH_PILL_EMERALD: u32 = 0x34D399;
 pub const DASH_WARN_BG: u32 = 0xFEF3C7;
 pub const DASH_WARN_TEXT: u32 = 0x92400E;
-pub const DASH_ERROR_TEXT: u32 = 0xB91C1C;
-pub const DASH_HOVER_TINT: u32 = 0xE8E6DF;
+pub const DASH_ERROR_TEXT: u32 = 0xC5221F;
+pub const DASH_HOVER_TINT: u32 = 0xDCEBFD;
 
 const SIDEBAR_W: f32 = 224.0;
 const WM_DASH_CITY_RESULTS: u32 = WM_APP + 61;
@@ -412,7 +414,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         return;
     }
 
-    // Blend native Windows 11 titlebar with the warm alabaster surface.
+    // Blend native Windows 11 titlebar with Clearday surface (#FCFCFE).
     unsafe {
         let dark_mode: i32 = 0;
         let _ = DwmSetWindowAttribute(
@@ -421,14 +423,14 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
             &dark_mode as *const _ as *const _,
             std::mem::size_of::<i32>() as u32,
         );
-        let caption_color: u32 = 0x00F2F6F7; // COLORREF BGR for #F7F6F2
+        let caption_color: u32 = 0x00FEFCFC; // COLORREF BGR for #FCFCFE
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWINDOWATTRIBUTE(35),
             &caption_color as *const _ as *const _,
             std::mem::size_of::<u32>() as u32,
         );
-        let text_color: u32 = 0x00131414; // COLORREF BGR for #141413
+        let text_color: u32 = 0x0020120B; // COLORREF BGR for #0B1220
         let _ = DwmSetWindowAttribute(
             hwnd,
             DWMWINDOWATTRIBUTE(36),
@@ -981,12 +983,12 @@ impl DashboardState {
             // Keyboard focus ring on focused hit item.
             if let Some(fi) = self.focused_idx {
                 if let Some(item) = self.hits.get(fi) {
-                    brush.SetColor(&color(DASH_ACCENT_EMERALD, 1.0));
+                    brush.SetColor(&color(DASH_PRIMARY, 1.0));
                     rt.DrawRoundedRectangle(
                         &D2D1_ROUNDED_RECT {
                             rect: inset(item.rect, -2.0, -2.0),
-                            radiusX: 10.0,
-                            radiusY: 10.0,
+                            radiusX: 12.0,
+                            radiusY: 12.0,
                         },
                         &brush,
                         2.0,
@@ -1004,8 +1006,8 @@ impl DashboardState {
 
     unsafe fn draw_sidebar(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, h: f32) {
         let mark = D2D_RECT_F { left: 18.0, top: 22.0, right: 52.0, bottom: 56.0 };
-        brush.SetColor(&color(DASH_INK, 1.0));
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mark, radiusX: 9.0, radiusY: 9.0 }, brush);
+        brush.SetColor(&color(DASH_PRIMARY, 1.0));
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mark, radiusX: 10.0, radiusY: 10.0 }, brush);
         brush.SetColor(&color(DASH_INK_ON_DARK, 1.0));
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
@@ -1015,7 +1017,7 @@ impl DashboardState {
             },
             brush,
         );
-        brush.SetColor(&color(DASH_PILL_EMERALD, 1.0));
+        brush.SetColor(&color(DASH_TINT, 1.0));
         rt.FillEllipse(
             &D2D1_ELLIPSE { point: D2D_POINT_2F { x: mark.right - 11.0, y: (mark.top + mark.bottom) * 0.5 }, radiusX: 2.6, radiusY: 2.6 },
             brush,
@@ -1033,15 +1035,15 @@ impl DashboardState {
 
             if active {
                 brush.SetColor(&color(DASH_CARD, 1.0));
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 12.0, radiusY: 12.0 }, brush);
                 brush.SetColor(&color(DASH_BORDER, 1.0));
-                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 10.0, radiusY: 10.0 }, brush, 1.0, None);
+                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 12.0, radiusY: 12.0 }, brush, 1.0, None);
             } else if hovered {
                 brush.SetColor(&color(DASH_HOVER_TINT, 1.0));
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 12.0, radiusY: 12.0 }, brush);
             }
 
-            let icon_color = if active { DASH_INK } else { DASH_INK_SECONDARY };
+            let icon_color = if active { DASH_PRIMARY } else { DASH_INK_SECONDARY };
             draw_nav_icon(rt, page, item_rect.left + 12.0, (item_rect.top + item_rect.bottom) * 0.5, brush, icon_color);
             self.draw_text(
                 rt,
@@ -1057,7 +1059,7 @@ impl DashboardState {
 
         let status_y = h - 76.0;
         let island_on = self.snapshot.config.island.enabled;
-        brush.SetColor(&color(if island_on { DASH_ACCENT_EMERALD } else { DASH_CONTROL_BORDER }, 1.0));
+        brush.SetColor(&color(if island_on { DASH_SUCCESS } else { DASH_CONTROL_BORDER }, 1.0));
         rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: 22.0, y: status_y + 9.0 }, radiusX: 3.5, radiusY: 3.5 }, brush);
         self.draw_text(
             rt,
@@ -1069,8 +1071,8 @@ impl DashboardState {
         );
 
         let btn_rect = D2D_RECT_F { left: 14.0, top: h - 52.0, right: SIDEBAR_W - 14.0, bottom: h - 14.0 };
-        brush.SetColor(&color(DASH_INK, 1.0));
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
+        brush.SetColor(&color(DASH_PRIMARY, 1.0));
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_rect, radiusX: 19.0, radiusY: 19.0 }, brush);
         let (btn_lbl, btn_act) = if !island_on {
             ("Aktifkan Island", DashAction::ToggleIslandEnabled)
         } else if self.snapshot.island_expanded {
@@ -1098,9 +1100,9 @@ impl DashboardState {
             let card_rect = D2D_RECT_F { left: cx, top: y, right: cx + card_w, bottom: y + card_h };
             let selected = self.snapshot.config.island.style == *st;
             brush.SetColor(&color(DASH_CARD, 1.0));
-            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_rect, radiusX: 12.0, radiusY: 12.0 }, brush);
-            brush.SetColor(&color(if selected { DASH_INK } else { DASH_BORDER }, 1.0));
-            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_rect, radiusX: 12.0, radiusY: 12.0 }, brush, if selected { 1.6 } else { 1.0 }, None);
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_rect, radiusX: 14.0, radiusY: 14.0 }, brush);
+            brush.SetColor(&color(if selected { DASH_PRIMARY } else { DASH_BORDER }, 1.0));
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_rect, radiusX: 14.0, radiusY: 14.0 }, brush, if selected { 2.0 } else { 1.0 }, None);
 
             let prev = D2D_RECT_F { left: cx + 10.0, top: y + 10.0, right: cx + card_w - 10.0, bottom: y + 54.0 };
             brush.SetColor(&color(DASH_SIDEBAR, 1.0));
@@ -1131,7 +1133,7 @@ impl DashboardState {
             self.draw_text(rt, sub, &self.fmt_row_sub, D2D_RECT_F { left: cx + 14.0, top: y + 78.0, right: cx + card_w - 40.0, bottom: y + 96.0 }, brush, DASH_INK_SECONDARY);
             if selected {
                 let c_pt = D2D_POINT_2F { x: cx + card_w - 22.0, y: y + 78.0 };
-                brush.SetColor(&color(DASH_INK, 1.0));
+                brush.SetColor(&color(DASH_PRIMARY, 1.0));
                 rt.FillEllipse(&D2D1_ELLIPSE { point: c_pt, radiusX: 9.0, radiusY: 9.0 }, brush);
                 brush.SetColor(&color(DASH_INK_ON_DARK, 1.0));
                 rt.DrawLine(D2D_POINT_2F { x: c_pt.x - 3.5, y: c_pt.y + 0.3 }, D2D_POINT_2F { x: c_pt.x - 1.0, y: c_pt.y + 3.0 }, brush, 1.6, None);
@@ -1278,15 +1280,15 @@ impl DashboardState {
                 for (name, time) in today.times {
                     let is_next = status.next_name == name;
                     if is_next {
-                        brush.SetColor(&color(DASH_SIDEBAR, 1.0));
+                        brush.SetColor(&color(DASH_TINT, 1.0));
                         rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 12.0, top: ry, right: x + w - 12.0, bottom: ry + 26.0 }, radiusX: 7.0, radiusY: 7.0 },
+                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 12.0, top: ry, right: x + w - 12.0, bottom: ry + 26.0 }, radiusX: 8.0, radiusY: 8.0 },
                             brush,
                         );
                     }
                     let label = if is_next { format!("{}  (berikutnya)", name.label()) } else { name.label().to_string() };
-                    self.draw_text(rt, &label, if is_next { &self.fmt_nav_active } else { &self.fmt_row_sub }, D2D_RECT_F { left: x + 20.0, top: ry, right: x + w - 90.0, bottom: ry + 26.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK });
-                    self.draw_tabular_text(rt, &time.format("%H:%M").to_string(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 90.0, top: ry, right: x + w - 20.0, bottom: ry + 26.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK_SECONDARY });
+                    self.draw_text(rt, &label, if is_next { &self.fmt_nav_active } else { &self.fmt_row_sub }, D2D_RECT_F { left: x + 20.0, top: ry, right: x + w - 90.0, bottom: ry + 26.0 }, brush, if is_next { DASH_PRIMARY } else { DASH_INK });
+                    self.draw_tabular_text(rt, &time.format("%H:%M").to_string(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 90.0, top: ry, right: x + w - 20.0, bottom: ry + 26.0 }, brush, if is_next { DASH_PRIMARY } else { DASH_INK_SECONDARY });
                     ry += 28.0;
                 }
             }
@@ -1351,14 +1353,12 @@ impl DashboardState {
                     let cy = ry_base + 22.0 + row as f32 * (chip_h + 6.0);
                     let cr = D2D_RECT_F { left: cx, top: cy, right: cx + chip_w, bottom: cy + chip_h };
                     let active = self.snapshot.config.prayer.city_id == qc.id;
-                    let rr = D2D1_ROUNDED_RECT { rect: cr, radiusX: 7.0, radiusY: 7.0 };
-                    brush.SetColor(&color(if active { DASH_INK } else { DASH_SIDEBAR }, 1.0));
+                    let rr = D2D1_ROUNDED_RECT { rect: cr, radiusX: 14.0, radiusY: 14.0 };
+                    brush.SetColor(&color(if active { DASH_TINT } else { DASH_SIDEBAR }, 1.0));
                     rt.FillRoundedRectangle(&rr, brush);
-                    if !active {
-                        brush.SetColor(&color(DASH_BORDER, 1.0));
-                        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
-                    }
-                    self.draw_text(rt, qc.label, &self.fmt_small_center, cr, brush, if active { DASH_INK_ON_DARK } else { DASH_INK });
+                    brush.SetColor(&color(if active { DASH_PRIMARY } else { DASH_BORDER }, 1.0));
+                    rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                    self.draw_text(rt, qc.label, &self.fmt_small_center, cr, brush, if active { DASH_PRIMARY } else { DASH_INK });
                     self.hits.push(HitItem { rect: cr, action: DashAction::SelectQuickCity(i), is_sidebar: false, is_text: false });
                 }
             }
@@ -1417,7 +1417,7 @@ impl DashboardState {
 
         match &self.snapshot.notification_access {
             NotificationAccessState::Allowed => {
-                self.draw_text(rt, "Izin Notifikasi Windows Aktif", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_ACCENT_EMERALD);
+                self.draw_text(rt, "Izin Notifikasi Windows Aktif", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_SUCCESS);
                 self.draw_text(rt, "UserNotificationListener terhubung dan siap menangkap notifikasi aplikasi.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 16.0, bottom: y + 54.0 }, brush, DASH_INK_SECONDARY);
             }
             NotificationAccessState::DeniedNeedsSparsePackage => {
@@ -1535,10 +1535,10 @@ impl DashboardState {
         placeholder: &str,
     ) {
         let focused = self.active_input == Some(field);
-        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 8.0, radiusY: 8.0 };
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 12.0, radiusY: 12.0 };
         brush.SetColor(&color(DASH_CARD, 1.0));
         rt.FillRoundedRectangle(&rr, brush);
-        brush.SetColor(&color(if focused { DASH_ACCENT_EMERALD } else { DASH_CONTROL_BORDER }, 1.0));
+        brush.SetColor(&color(if focused { DASH_PRIMARY } else { DASH_CONTROL_BORDER }, 1.0));
         rt.DrawRoundedRectangle(&rr, brush, if focused { 2.0 } else { 1.0 }, None);
 
         let text_rect = inset(rect, 10.0, 0.0);
@@ -1562,7 +1562,7 @@ impl DashboardState {
     }
 
     unsafe fn draw_card_box(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32, h: f32) {
-        let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, radiusX: 12.0, radiusY: 12.0 };
+        let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, radiusX: 14.0, radiusY: 14.0 };
         brush.SetColor(&color(DASH_CARD, 1.0));
         rt.FillRoundedRectangle(&rr, brush);
         brush.SetColor(&color(DASH_BORDER, 1.0));
@@ -1583,7 +1583,7 @@ impl DashboardState {
         let rr = D2D1_ROUNDED_RECT { rect: track, radiusX: 11.0, radiusY: 11.0 };
 
         if on {
-            brush.SetColor(&color(DASH_INK, 1.0));
+            brush.SetColor(&color(DASH_PRIMARY, 1.0));
             rt.FillRoundedRectangle(&rr, brush);
             brush.SetColor(&color(DASH_CARD, 1.0));
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: tx + tw - 11.0, y: ty + 11.0 }, radiusX: 8.0, radiusY: 8.0 }, brush);
@@ -1609,7 +1609,7 @@ impl DashboardState {
 
         let track = D2D_RECT_F { left: sx, top: sy, right: sx + seg_w, bottom: sy + seg_h };
         brush.SetColor(&color(DASH_SIDEBAR, 1.0));
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: track, radiusX: 8.0, radiusY: 8.0 }, brush);
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: track, radiusX: 15.0, radiusY: 15.0 }, brush);
 
         let n = options.len().max(1) as f32;
         let cell_w = (seg_w - 6.0) / n;
@@ -1618,18 +1618,19 @@ impl DashboardState {
             let is_act = i == active_idx;
             if is_act {
                 brush.SetColor(&color(DASH_CARD, 1.0));
-                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 }, brush);
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 12.0, radiusY: 12.0 }, brush);
                 brush.SetColor(&color(DASH_BORDER, 1.0));
-                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 }, brush, 1.0, None);
+                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 12.0, radiusY: 12.0 }, brush, 1.0, None);
             }
-            self.draw_text(rt, lbl, &self.fmt_small_center, r, brush, if is_act { DASH_INK } else { DASH_INK_SECONDARY });
+            self.draw_text(rt, lbl, &self.fmt_small_center, r, brush, if is_act { DASH_PRIMARY } else { DASH_INK_SECONDARY });
             self.hits.push(HitItem { rect: r, action: act.clone(), is_sidebar: false, is_text: false });
         }
     }
 
     unsafe fn draw_button_pill(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, rect: D2D_RECT_F, label: &str, primary: bool, action: DashAction) {
-        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 8.0, radiusY: 8.0 };
-        brush.SetColor(&color(if primary { DASH_INK } else { DASH_CARD }, 1.0));
+        let rad = (rect.bottom - rect.top) * 0.5;
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
+        brush.SetColor(&color(if primary { DASH_PRIMARY } else { DASH_CARD }, 1.0));
         rt.FillRoundedRectangle(&rr, brush);
         if !primary {
             brush.SetColor(&color(DASH_CONTROL_BORDER, 1.0));
@@ -1641,7 +1642,7 @@ impl DashboardState {
 
     unsafe fn draw_status_note(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32) -> f32 {
         if let Some((msg, is_err)) = &self.status_note {
-            self.draw_text(rt, msg, &self.fmt_meta, D2D_RECT_F { left: x + 4.0, top: y, right: x + w, bottom: y + 22.0 }, brush, if *is_err { DASH_ERROR_TEXT } else { DASH_ACCENT_EMERALD });
+            self.draw_text(rt, msg, &self.fmt_meta, D2D_RECT_F { left: x + 4.0, top: y, right: x + w, bottom: y + 22.0 }, brush, if *is_err { DASH_ERROR_TEXT } else { DASH_SUCCESS });
             return y + 24.0;
         }
         y
@@ -2011,7 +2012,10 @@ mod tests {
         assert!(ratio(DASH_INK_SECONDARY, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_INK_MUTED, DASH_SIDEBAR) >= 4.5);
         assert!(ratio(DASH_INK_MUTED, DASH_CARD) >= 4.5);
-        assert!(ratio(DASH_ACCENT_EMERALD, DASH_CARD) >= 4.5);
+        assert!(ratio(DASH_PRIMARY, DASH_CARD) >= 4.5);
+        assert!(ratio(DASH_PRIMARY, DASH_TINT) >= 4.5);
+        assert!(ratio(DASH_INK_ON_DARK, DASH_PRIMARY) >= 4.5);
+        assert!(ratio(DASH_SUCCESS, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_WARN_TEXT, DASH_WARN_BG) >= 4.5);
         assert!(ratio(DASH_ERROR_TEXT, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_CONTROL_BORDER, DASH_CARD) >= 3.0);
