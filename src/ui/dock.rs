@@ -2050,15 +2050,35 @@ unsafe extern "system" fn dock_wnd_proc(
                         }
                     }
                 } else if let Some(sp) = hit_status_part(&dw.status_hits, lx, ly) {
+                    let anchor_dip_x = if sp == StatusPart::TrayOverflow {
+                        dw.status_hits
+                            .iter()
+                            .find(|(_, p)| *p == StatusPart::TrayOverflow)
+                            .map(|(r, _)| (r.left + r.right) * 0.5)
+                            .unwrap_or((dw.last_status_rect.left + dw.last_status_rect.right) * 0.5)
+                    } else {
+                        (dw.last_status_rect.left + dw.last_status_rect.right) * 0.5
+                    };
+                    let mut anchor = POINT {
+                        x: (anchor_dip_x * dw.scale).round() as i32,
+                        y: (dw.last_status_rect.top * dw.scale).round() as i32,
+                    };
+                    let _ = ClientToScreen(hwnd, &mut anchor);
                     let plan = match sp {
                         StatusPart::TrayOverflow => {
-                            LeftClickPlan::StatusCmd(ControlCommand::ToggleTrayOverflow)
+                            LeftClickPlan::StatusCmd(ControlCommand::ToggleTrayOverflow {
+                                anchor_x: anchor.x,
+                                dock_top: anchor.y,
+                            })
                         }
                         StatusPart::Wifi
                         | StatusPart::Bluetooth
                         | StatusPart::Volume
                         | StatusPart::Battery => {
-                            LeftClickPlan::StatusCmd(ControlCommand::ToggleQuickSettings)
+                            LeftClickPlan::StatusCmd(ControlCommand::ToggleQuickSettings {
+                                anchor_x: anchor.x,
+                                dock_top: anchor.y,
+                            })
                         }
                         StatusPart::Clock => LeftClickPlan::StatusOpenTab(ExpandedTab::Calendar),
                     };
@@ -2128,9 +2148,22 @@ unsafe extern "system" fn dock_wnd_proc(
                         );
                     }
                 } else if let Some(sp) = hit_status_part(&dw.status_hits, lx, ly) {
+                    let mut anchor = POINT {
+                        x: (((dw.last_status_rect.left + dw.last_status_rect.right) * 0.5)
+                            * dw.scale)
+                            .round() as i32,
+                        y: (dw.last_status_rect.top * dw.scale).round() as i32,
+                    };
+                    let _ = ClientToScreen(hwnd, &mut anchor);
                     let cmd = match sp {
-                        StatusPart::Wifi => Some(ControlCommand::OpenQuickWifi),
-                        StatusPart::Bluetooth => Some(ControlCommand::OpenQuickBluetooth),
+                        StatusPart::Wifi => Some(ControlCommand::OpenQuickWifi {
+                            anchor_x: anchor.x,
+                            dock_top: anchor.y,
+                        }),
+                        StatusPart::Bluetooth => Some(ControlCommand::OpenQuickBluetooth {
+                            anchor_x: anchor.x,
+                            dock_top: anchor.y,
+                        }),
                         StatusPart::Volume => Some(ControlCommand::ToggleMute),
                         StatusPart::Battery => Some(ControlCommand::OpenPower),
                         _ => None,

@@ -41,10 +41,10 @@ impl Default for ControlsSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControlCommand {
     Refresh,
-    ToggleQuickSettings,
-    OpenQuickWifi,
-    OpenQuickBluetooth,
-    ToggleTrayOverflow,
+    ToggleQuickSettings { anchor_x: i32, dock_top: i32 },
+    OpenQuickWifi { anchor_x: i32, dock_top: i32 },
+    OpenQuickBluetooth { anchor_x: i32, dock_top: i32 },
+    ToggleTrayOverflow { anchor_x: i32, dock_top: i32 },
     SetVolume(u8),
     ToggleMute,
     ToggleMicMute,
@@ -55,6 +55,18 @@ pub enum ControlCommand {
     OpenNightLight,
     OpenPower,
     LockScreen,
+}
+
+pub fn compute_popup_pos(
+    anchor_x: i32,
+    dock_top: i32,
+    popup_w: i32,
+    popup_h: i32,
+    screen_w: i32,
+) -> (i32, i32) {
+    let x = (anchor_x - popup_w / 2).clamp(8, (screen_w - popup_w - 8).max(8));
+    let y = dock_top - 8 - popup_h;
+    (x, y)
 }
 
 pub fn friendly_call_app_name(exe_name: &str) -> String {
@@ -160,20 +172,26 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                 }
                 for cmd in other_cmds {
                     match cmd {
-                        ControlCommand::ToggleQuickSettings => {
+                        ControlCommand::ToggleQuickSettings { anchor_x, dock_top } => {
+                            let was_open = is_foreground_class("ControlCenterWindow");
                             send_key_combo(&[
                                 windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN.0,
                                 b'A' as u16,
                             ]);
+                            if !was_open {
+                                reposition_native_popup("ControlCenterWindow", anchor_x, dock_top);
+                            }
                         }
-                        ControlCommand::OpenQuickWifi => {
+                        ControlCommand::OpenQuickWifi { anchor_x, dock_top } => {
                             open_uri("ms-actioncenter:controlcenter/wifi");
+                            reposition_native_popup("ControlCenterWindow", anchor_x, dock_top);
                         }
-                        ControlCommand::OpenQuickBluetooth => {
+                        ControlCommand::OpenQuickBluetooth { anchor_x, dock_top } => {
                             open_uri("ms-actioncenter:controlcenter/bluetooth");
+                            reposition_native_popup("ControlCenterWindow", anchor_x, dock_top);
                         }
-                        ControlCommand::ToggleTrayOverflow => {
-                            toggle_tray_overflow();
+                        ControlCommand::ToggleTrayOverflow { anchor_x, dock_top } => {
+                            toggle_tray_overflow(anchor_x, dock_top);
                         }
                         ControlCommand::ToggleMute => {
                             let next = !snap.muted;
@@ -341,25 +359,94 @@ fn send_key_combo(keys: &[u16]) {
 }
 
 #[cfg(windows)]
-fn toggle_tray_overflow() {
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_RETURN};
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
+fn is_foreground_class(target_class: &str) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
-    let cls: Vec<u16> = "TopLevelWindowForOverflowXamlIsland\0"
-        .encode_utf16()
-        .collect();
-    let visible = unsafe {
-        FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
-            .ok()
-            .is_some_and(|h| !h.0.is_null() && IsWindowVisible(h).as_bool())
+    unsafe {
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return false;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut buf);
+        len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == target_class
+    }
+}
+
+#[cfg(windows)]
+fn reposition_native_popup(target_class: &str, anchor_x: i32, dock_top: i32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, SetWindowPos,
+        SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
     };
-    if visible {
+
+    for _ in 0..24 {
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.0.is_null() {
+                let mut buf = [0u16; 128];
+                let len = GetClassNameW(fg, &mut buf);
+                if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == target_class {
+                    let sw = GetSystemMetrics(SM_CXSCREEN);
+                    let mut rc = RECT::default();
+                    if GetWindowRect(fg, &mut rc).is_ok() {
+                        let (x, y) = compute_popup_pos(
+                            anchor_x,
+                            dock_top,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            sw,
+                        );
+                        let _ = SetWindowPos(
+                            fg,
+                            HWND::default(),
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    // Re-apply once after XAML finishes measuring height.
+                    thread::sleep(Duration::from_millis(60));
+                    if GetForegroundWindow() == fg && GetWindowRect(fg, &mut rc).is_ok() {
+                        let (x, y) = compute_popup_pos(
+                            anchor_x,
+                            dock_top,
+                            rc.right - rc.left,
+                            rc.bottom - rc.top,
+                            sw,
+                        );
+                        let _ = SetWindowPos(
+                            fg,
+                            HWND::default(),
+                            x,
+                            y,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+}
+
+#[cfg(windows)]
+fn toggle_tray_overflow(anchor_x: i32, dock_top: i32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_RETURN};
+
+    if is_foreground_class("TopLevelWindowForOverflowXamlIsland") {
         send_key_combo(&[VK_ESCAPE.0]);
     } else {
         send_key_combo(&[VK_LWIN.0, b'B' as u16]);
         thread::sleep(Duration::from_millis(120));
         send_key_combo(&[VK_RETURN.0]);
+        reposition_native_popup("TopLevelWindowForOverflowXamlIsland", anchor_x, dock_top);
     }
 }
 
@@ -801,5 +888,13 @@ mod tests {
         assert_eq!(friendly_call_app_name("obs64.exe"), "OBS");
         assert_eq!(friendly_call_app_name("MyCallApp.Exe"), "MyCallApp");
         assert_eq!(friendly_call_app_name(""), "");
+    }
+
+    #[test]
+    fn compute_popup_pos_centers_above_dock_and_clamps_screen_edges() {
+        assert_eq!(compute_popup_pos(1250, 1012, 234, 194, 1920), (1133, 810));
+        assert_eq!(compute_popup_pos(1250, 1012, 384, 1032, 1920), (1058, -28));
+        assert_eq!(compute_popup_pos(20, 1012, 234, 194, 1920), (8, 810));
+        assert_eq!(compute_popup_pos(1910, 1012, 234, 194, 1920), (1678, 810));
     }
 }
