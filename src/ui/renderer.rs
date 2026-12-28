@@ -2,14 +2,14 @@ use crate::config::IslandStyle;
 use crate::events::{AlbumArt, ExpandedTab, PlaybackStatus, UiAction};
 use crate::services::calendar::{
     build_month_grid, format_full_id_date, format_id_month_year, holiday_name, id_month_short,
-    id_weekday_short, upcoming_id_holiday,
+    id_weekday_short,
 };
 use crate::services::lyrics::{active_line_index, LyricsState};
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::format_countdown;
 use crate::services::weather::{WeatherIcon, WeatherState};
 use crate::state::{FocusPhase, IslandMode, IslandState, PrayerLoadState};
-use chrono::{Datelike, Local, Timelike, Weekday};
+use chrono::{Datelike, Local, Timelike};
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -94,6 +94,7 @@ pub struct RenderFrameOutput {
 }
 
 pub struct IslandRenderer {
+    fmt_slim: IDWriteTextFormat,
     fmt_clock: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
     fmt_body_med: IDWriteTextFormat,
@@ -159,6 +160,7 @@ impl IslandRenderer {
         let c = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
         let n = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
         Ok(Self {
+            fmt_slim: make_fmt(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, c, false)?,
             fmt_clock: make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, c, false)?,
             fmt_body: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
             fmt_body_med: make_fmt(12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
@@ -339,28 +341,36 @@ impl IslandRenderer {
 
             match state.current_mode {
                 IslandMode::Slim => {
+                    let clock = now_local.format("%H:%M").to_string();
                     let live = state.has_live_indicator(now_dt);
-                    let (handle_hex, handle_alpha) = if live {
-                        (ACCENT_EMERALD, 0.95)
-                    } else {
-                        (TEXT_PRIMARY, 0.42)
+                    if live {
+                        brush.SetColor(&color(ACCENT_EMERALD, 1.0));
+                        ctx.FillEllipse(
+                            &D2D1_ELLIPSE {
+                                point: D2D_POINT_2F {
+                                    x: pill_rect.left + 12.0,
+                                    y: (pill_rect.top + pill_rect.bottom) * 0.5,
+                                },
+                                radiusX: 2.5,
+                                radiusY: 2.5,
+                            },
+                            &brush,
+                        );
+                    }
+                    let tr = D2D_RECT_F {
+                        left: pill_rect.left + if live { 15.0 } else { 4.0 },
+                        top: pill_rect.top,
+                        right: pill_rect.right - 4.0,
+                        bottom: pill_rect.bottom,
                     };
-                    let cx = (pill_rect.left + pill_rect.right) * 0.5;
-                    let cy = (pill_rect.top + pill_rect.bottom) * 0.5;
-                    let handle = D2D_RECT_F {
-                        left: cx - 14.0,
-                        top: cy - 1.25,
-                        right: cx + 14.0,
-                        bottom: cy + 1.25,
-                    };
-                    brush.SetColor(&color(handle_hex, handle_alpha));
-                    ctx.FillRoundedRectangle(
-                        &D2D1_ROUNDED_RECT {
-                            rect: handle,
-                            radiusX: 1.25,
-                            radiusY: 1.25,
-                        },
+                    self.draw_tabular_text(
+                        ctx,
+                        dw,
+                        &clock,
+                        &self.fmt_slim,
+                        tr,
                         &brush,
+                        TEXT_PRIMARY,
                     );
                     hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand });
                 }
@@ -910,30 +920,23 @@ impl IslandRenderer {
         };
         self.draw_text(ctx, &panel_title, &self.fmt_body_med, D2D_RECT_F { left: rx, top: body.top + 26.0, right: rx + rw, bottom: body.top + 44.0 }, brush, TEXT_PRIMARY);
 
-        if sel == today {
-            if let Some((name, dt, days)) = upcoming_id_holiday(today) {
-                let txt = if days == 0 {
-                    format!("Libur: {name}")
-                } else {
-                    format!("Libur: {name} ({} {}, {days}h)", dt.day(), id_month_short(dt.month()))
-                };
-                self.draw_text(ctx, &txt, &self.fmt_meta, D2D_RECT_F { left: rx, top: body.top + 43.0, right: rx + rw, bottom: body.top + 60.0 }, brush, TEXT_SECONDARY);
-            }
+        let has_holiday = if let Some(hname) = holiday_name(sel) {
+            self.draw_text(
+                ctx,
+                &format!("Libur Nasional: {hname}"),
+                &self.fmt_meta,
+                D2D_RECT_F { left: rx, top: body.top + 43.0, right: rx + rw, bottom: body.top + 60.0 },
+                brush,
+                ACCENT_AMBER,
+            );
+            true
         } else {
-            let diff = (sel - today).num_days();
-            let offset_txt = if diff > 0 { format!("{diff}h lagi") } else { format!("{}h lalu", -diff) };
-            let (desc, desc_color) = if let Some(hname) = holiday_name(sel) {
-                (format!("Libur: {hname} ({offset_txt})"), ACCENT_AMBER)
-            } else if sel.weekday() == Weekday::Sun {
-                (format!("Minggu  ·  {offset_txt}"), TEXT_SECONDARY)
-            } else {
-                (format!("Hari biasa  ·  {offset_txt}"), TEXT_SECONDARY)
-            };
-            self.draw_text(ctx, &desc, &self.fmt_meta, D2D_RECT_F { left: rx, top: body.top + 43.0, right: rx + rw, bottom: body.top + 60.0 }, brush, desc_color);
-        }
+            false
+        };
 
         // Compact prayer + weather strip.
-        let strip = D2D_RECT_F { left: rx, top: body.top + 64.0, right: rx + rw, bottom: body.top + 86.0 };
+        let strip_top = if has_holiday { body.top + 64.0 } else { body.top + 48.0 };
+        let strip = D2D_RECT_F { left: rx, top: strip_top, right: rx + rw, bottom: strip_top + 22.0 };
         brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: strip, radiusX: 7.0, radiusY: 7.0 }, brush);
         let mut strip_parts: Vec<String> = Vec::new();
@@ -948,9 +951,9 @@ impl IslandRenderer {
         }
 
         // Task list for selected date.
-        self.draw_text(ctx, "Tugas", &self.fmt_tiny_left, D2D_RECT_F { left: rx, top: body.top + 92.0, right: rx + rw, bottom: body.top + 108.0 }, brush, TEXT_MUTED);
+        self.draw_text(ctx, "Tugas", &self.fmt_tiny_left, D2D_RECT_F { left: rx, top: strip_top + 28.0, right: rx + rw, bottom: strip_top + 44.0 }, brush, TEXT_MUTED);
         let day_tasks = state.tasks.for_date(sel);
-        let mut ty = body.top + 108.0;
+        let mut ty = strip_top + 44.0;
         if day_tasks.is_empty() {
             self.draw_text(ctx, "Belum ada tugas", &self.fmt_meta, D2D_RECT_F { left: rx, top: ty + 6.0, right: rx + rw, bottom: ty + 28.0 }, brush, TEXT_MUTED);
         } else {

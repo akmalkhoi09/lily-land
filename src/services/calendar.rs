@@ -152,6 +152,7 @@ pub fn is_id_holiday(date: NaiveDate) -> bool {
     holiday_name(date).is_some()
 }
 
+#[cfg(test)]
 pub fn upcoming_id_holiday(today: NaiveDate) -> Option<(&'static str, NaiveDate, i64)> {
     ID_HOLIDAYS
         .iter()

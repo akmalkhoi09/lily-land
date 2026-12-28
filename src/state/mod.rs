@@ -176,9 +176,9 @@ impl PillGeometry {
     pub fn for_mode_and_config(mode: IslandMode, show_date_in_standby: bool) -> Self {
         match mode {
             IslandMode::Slim => Self {
-                width: 72.0,
-                height: 10.0,
-                corner_radius: 5.0,
+                width: 74.0,
+                height: 22.0,
+                corner_radius: 11.0,
             },
             IslandMode::Standby => Self {
                 width: if show_date_in_standby { 186.0 } else { 112.0 },
@@ -819,8 +819,8 @@ mod tests {
         state.slim_context = true;
         assert_eq!(state.target_mode(now_dt, t0), IslandMode::Slim);
         let geom = PillGeometry::for_mode_and_config(IslandMode::Slim, true);
-        assert_eq!(geom.width, 72.0);
-        assert_eq!(geom.height, 10.0);
+        assert_eq!(geom.width, 74.0);
+        assert_eq!(geom.height, 22.0);
 
         state.hover_active = true;
         assert_eq!(state.target_mode(now_dt, t0), IslandMode::CompactMusic);
