@@ -711,7 +711,8 @@ impl AppController {
                     }
                 }
                 AppEvent::ControlsUpdated(controls) => {
-                    self.state.controls = controls;
+                    self.state.controls = controls.clone();
+                    dock::update_controls(controls);
                     dirty = true;
                 }
                 AppEvent::NotificationAccessChanged(access) => {
@@ -732,16 +733,48 @@ impl AppController {
                     dock::update_fullscreen(fs);
                     dirty = true;
                 }
+                AppEvent::MaximizedWindowChanged(max) => {
+                    dock::update_slim_context(max);
+                }
                 AppEvent::SlimContextChanged(slim) => {
                     self.state.slim_context = slim;
-                    dock::update_slim_context(slim);
                     dirty = true;
                 }
                 AppEvent::DockAppsUpdated {
                     apps,
                     foreground_exe,
+                    foreground_hwnd,
                 } => {
-                    dock::update_apps(apps, foreground_exe);
+                    dock::update_apps(apps, foreground_exe, foreground_hwnd);
+                }
+                AppEvent::OpenIslandTab(tab) => {
+                    if self.state.config.island.enabled {
+                        self.state.switch_tab(tab);
+                        self.state.expanded_at = now;
+                        if tab == ExpandedTab::Controls {
+                            self.controls_svc.send(ControlCommand::Refresh);
+                        }
+                        unsafe {
+                            let _ = SetForegroundWindow(self.hwnd);
+                        }
+                        dirty = true;
+                    }
+                }
+                AppEvent::DockControlCommand(cmd) => {
+                    match cmd {
+                        ControlCommand::ToggleMute => {
+                            self.state.controls.muted = !self.state.controls.muted;
+                            dock::update_controls(self.state.controls.clone());
+                        }
+                        ControlCommand::SetVolume(pct) => {
+                            self.state.controls.volume_pct = pct.min(100);
+                            self.state.controls.muted = pct == 0;
+                            dock::update_controls(self.state.controls.clone());
+                        }
+                        _ => {}
+                    }
+                    self.controls_svc.send(cmd);
+                    dirty = true;
                 }
                 AppEvent::RestoreWindowsTaskbar => {
                     self.taskbar_guard.restore();
@@ -779,6 +812,7 @@ impl AppController {
         let cur_min = now_local.minute();
         if cur_min != self.last_clock_min {
             self.last_clock_min = cur_min;
+            dock::redraw_if_visible();
             dirty = true;
         }
         let cur_sec = now_local.second();

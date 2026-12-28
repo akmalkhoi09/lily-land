@@ -1,5 +1,5 @@
 use crate::config::DockConfig;
-use crate::services::dock::{app_label_from_path, exe_key, RunningApp};
+use crate::services::dock::{app_label_from_path, exe_key, AppWindow, RunningApp};
 use crate::state::spring::Spring;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 
@@ -10,7 +10,12 @@ pub const DOCK_DIVIDER_GAP: f32 = 16.0;
 pub const DOCK_BAR_H: f32 = 60.0;
 pub const DOCK_PAD_X: f32 = 12.0;
 pub const DOCK_BOTTOM_MARGIN: f32 = 8.0;
+pub const DOCK_STATUS_GAP: f32 = 10.0;
 pub const DOCK_WIN_HEIGHT: i32 = 124;
+
+pub fn status_pill_width(has_battery: bool) -> f32 {
+    if has_battery { 212.0 } else { 160.0 }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockItem {
@@ -18,7 +23,7 @@ pub struct DockItem {
     pub exe_key: String,
     pub label: String,
     pub pinned: bool,
-    pub hwnds: Vec<isize>,
+    pub windows: Vec<AppWindow>,
     pub is_foreground: bool,
 }
 
@@ -34,6 +39,7 @@ pub struct DockItemLayout {
 pub struct DockState {
     pub items: Vec<DockItem>,
     pub pinned_count: usize,
+    pub foreground_hwnd: Option<isize>,
     pub hover_x: Option<f32>,
     pub hovered_index: Option<usize>,
     pub hover_scales: Vec<f32>,
@@ -56,6 +62,7 @@ impl DockState {
         Self {
             items: Vec::new(),
             pinned_count: 0,
+            foreground_hwnd: None,
             hover_x: None,
             hovered_index: None,
             hover_scales: Vec::new(),
@@ -70,6 +77,7 @@ impl DockState {
         pinned_apps: &[String],
         running: &[RunningApp],
         foreground_exe: Option<&str>,
+        foreground_hwnd: Option<isize>,
     ) {
         let mut items: Vec<DockItem> = Vec::with_capacity(pinned_apps.len() + running.len());
         let mut matched_keys: Vec<String> = Vec::new();
@@ -81,8 +89,8 @@ impl DockState {
                 continue;
             }
             let running_match = running.iter().find(|r| exe_key(&r.exe_path) == key);
-            let (label, hwnds) = match running_match {
-                Some(r) => (r.label.clone(), r.hwnds.clone()),
+            let (label, windows) = match running_match {
+                Some(r) => (r.label.clone(), r.windows.clone()),
                 None => (app_label_from_path(path), Vec::new()),
             };
             let is_fg = fg_key.as_deref() == Some(key.as_str());
@@ -92,7 +100,7 @@ impl DockState {
                 exe_key: key,
                 label,
                 pinned: true,
-                hwnds,
+                windows,
                 is_foreground: is_fg,
             });
         }
@@ -109,12 +117,13 @@ impl DockState {
                 exe_key: key,
                 label: r.label.clone(),
                 pinned: false,
-                hwnds: r.hwnds.clone(),
+                windows: r.windows.clone(),
                 is_foreground: is_fg,
             });
         }
 
         self.pinned_count = pinned_count;
+        self.foreground_hwnd = foreground_hwnd;
         self.items = items;
         self.hover_scales.resize(self.items.len(), 0.0);
         if self.hovered_index.is_some_and(|i| i >= self.items.len()) {
@@ -199,7 +208,8 @@ impl DockState {
         &self,
         win_w: f32,
         magnify: bool,
-    ) -> (D2D_RECT_F, Option<f32>, Vec<DockItemLayout>) {
+        status_w: f32,
+    ) -> (D2D_RECT_F, D2D_RECT_F, Option<f32>, Vec<DockItemLayout>) {
         let n = self.items.len();
         let has_divider = self.pinned_count > 0 && self.pinned_count < n;
 
@@ -223,8 +233,10 @@ impl DockState {
         }
 
         let slide_px = (1.0 - self.reveal_spring.value.clamp(0.0, 1.0)) * (DOCK_BAR_H + 22.0);
-        let bar_w = (content_w + DOCK_PAD_X * 2.0).max(88.0).min(win_w - 12.0);
-        let bar_left = (win_w - bar_w) * 0.5;
+        let max_bar_w = (win_w - status_w - DOCK_STATUS_GAP - 16.0).max(88.0);
+        let bar_w = (content_w + DOCK_PAD_X * 2.0).max(88.0).min(max_bar_w);
+        let total_w = bar_w + DOCK_STATUS_GAP + status_w;
+        let bar_left = (win_w - total_w) * 0.5;
         let bar_bottom = DOCK_WIN_HEIGHT as f32 - DOCK_BOTTOM_MARGIN + slide_px;
         let bar_top = bar_bottom - DOCK_BAR_H;
         let bar_rect = D2D_RECT_F {
@@ -233,8 +245,14 @@ impl DockState {
             right: bar_left + bar_w,
             bottom: bar_bottom,
         };
+        let status_rect = D2D_RECT_F {
+            left: bar_rect.right + DOCK_STATUS_GAP,
+            top: bar_top,
+            right: bar_rect.right + DOCK_STATUS_GAP + status_w,
+            bottom: bar_bottom,
+        };
 
-        let mut x = (win_w - content_w) * 0.5;
+        let mut x = bar_left + (bar_w - content_w) * 0.5;
         let mut divider_x = None;
         let mut layouts = Vec::with_capacity(n);
         let icon_base_bottom = bar_bottom - 10.0;
@@ -269,7 +287,7 @@ impl DockState {
             x += sz + DOCK_ICON_GAP;
         }
 
-        (bar_rect, divider_x, layouts)
+        (bar_rect, status_rect, divider_x, layouts)
     }
 }
 
@@ -278,11 +296,18 @@ mod tests {
     use super::*;
 
     fn run_app(path: &str, label: &str, hwnds: Vec<isize>) -> RunningApp {
+        let windows = hwnds
+            .iter()
+            .map(|&h| AppWindow {
+                hwnd: h,
+                title: format!("{label} #{h}"),
+            })
+            .collect();
         RunningApp {
             exe_path: path.to_string(),
             label: label.to_string(),
             primary_hwnd: hwnds.first().copied().unwrap_or(0),
-            hwnds,
+            windows,
         }
     }
 
@@ -297,14 +322,35 @@ mod tests {
             run_app("C:\\APPS\\CHROME.EXE", "Chrome", vec![10, 11]),
             run_app("C:\\Apps\\discord.exe", "Discord", vec![20]),
         ];
-        ds.sync_items(&pinned, &running, Some("c:\\apps\\discord.exe"));
+        ds.sync_items(&pinned, &running, Some("c:\\apps\\discord.exe"), Some(20));
         assert_eq!(ds.pinned_count, 2);
+        assert_eq!(ds.foreground_hwnd, Some(20));
         assert_eq!(ds.items.len(), 3);
-        assert_eq!(ds.items[0].hwnds, Vec::<isize>::new());
-        assert_eq!(ds.items[1].hwnds, vec![10, 11]);
+        assert!(ds.items[0].windows.is_empty());
+        assert_eq!(ds.items[1].windows.len(), 2);
+        assert_eq!(ds.items[1].windows[1].title, "Chrome #11");
         assert!(ds.items[1].pinned);
         assert!(!ds.items[2].pinned);
         assert!(ds.items[2].is_foreground);
+    }
+
+    #[test]
+    fn status_pill_sits_right_of_dock_bar_and_fits_window() {
+        let mut ds = DockState::new();
+        let pinned = vec![
+            "C:\\Windows\\explorer.exe".to_string(),
+            "C:\\Apps\\chrome.exe".to_string(),
+        ];
+        ds.sync_items(&pinned, &[], None, None);
+        let sw = status_pill_width(true);
+        let (bar, status, _, layouts) = ds.compute_layout(1440.0, false, sw);
+        assert!((status.left - (bar.right + DOCK_STATUS_GAP)).abs() < 1e-3);
+        assert!((status.right - status.left - sw).abs() < 1e-3);
+        assert_eq!(status.top, bar.top);
+        assert_eq!(status.bottom, bar.bottom);
+        assert!(status.right <= 1440.0);
+        assert!(layouts[0].icon_rect.left >= bar.left);
+        assert!(layouts[1].icon_rect.right <= bar.right);
     }
 
     #[test]

@@ -5,10 +5,16 @@ use std::thread;
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppWindow {
+    pub hwnd: isize,
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunningApp {
     pub exe_path: String,
     pub label: String,
-    pub hwnds: Vec<isize>,
+    pub windows: Vec<AppWindow>,
     pub primary_hwnd: isize,
 }
 
@@ -94,23 +100,29 @@ pub fn default_pinned_apps() -> Vec<String> {
 /// Merge newly scanned windows while preserving existing app slot order.
 pub fn merge_running_apps(
     prev_order: &mut Vec<String>,
-    raw_windows: Vec<(String, isize)>,
+    raw_windows: Vec<(String, isize, String)>,
 ) -> Vec<RunningApp> {
     let mut by_key: Vec<(String, RunningApp)> = Vec::new();
-    for (exe_path, hwnd) in raw_windows {
+    for (exe_path, hwnd, raw_title) in raw_windows {
         let key = exe_key(&exe_path);
+        let fallback_label = app_label_from_path(&exe_path);
+        let trimmed = raw_title.trim();
+        let title = if trimmed.is_empty() {
+            fallback_label.clone()
+        } else {
+            trimmed.to_string()
+        };
         if let Some((_, app)) = by_key.iter_mut().find(|(k, _)| *k == key) {
-            if !app.hwnds.contains(&hwnd) {
-                app.hwnds.push(hwnd);
+            if !app.windows.iter().any(|w| w.hwnd == hwnd) {
+                app.windows.push(AppWindow { hwnd, title });
             }
         } else {
-            let label = app_label_from_path(&exe_path);
             by_key.push((
                 key,
                 RunningApp {
                     exe_path,
-                    label,
-                    hwnds: vec![hwnd],
+                    label: fallback_label,
+                    windows: vec![AppWindow { hwnd, title }],
                     primary_hwnd: hwnd,
                 },
             ));
@@ -133,8 +145,42 @@ pub fn merge_running_apps(
     ordered
 }
 
+/// Compute the primary-monitor work area excluding the Windows taskbar rect.
+pub fn compute_restored_work_area(
+    screen_w: i32,
+    screen_h: i32,
+    tb_rect: [i32; 4],
+) -> [i32; 4] {
+    let [l, t, r, b] = tb_rect;
+    let tb_w = (r - l).max(0);
+    let tb_h = (b - t).max(0);
+    if tb_w == 0 || tb_h == 0 || screen_w <= 0 || screen_h <= 0 {
+        return [0, 0, screen_w, screen_h];
+    }
+    if tb_w >= tb_h {
+        // Horizontal taskbar: bottom or top.
+        if t > screen_h / 2 && t < screen_h {
+            [0, 0, screen_w, t]
+        } else if t <= 0 && b > 0 && b < screen_h / 2 {
+            [0, b, screen_w, screen_h]
+        } else {
+            [0, 0, screen_w, screen_h]
+        }
+    } else {
+        // Vertical taskbar: left or right.
+        if l <= 0 && r > 0 && r < screen_w / 2 {
+            [r, 0, screen_w, screen_h]
+        } else if l > screen_w / 2 && l < screen_w {
+            [0, 0, l, screen_h]
+        } else {
+            [0, 0, screen_w, screen_h]
+        }
+    }
+}
+
 pub struct TaskbarGuard {
     hidden: bool,
+    saved_work_area: Option<[i32; 4]>,
 }
 
 impl Default for TaskbarGuard {
@@ -145,12 +191,26 @@ impl Default for TaskbarGuard {
 
 impl TaskbarGuard {
     pub fn new() -> Self {
-        Self { hidden: false }
+        Self {
+            hidden: false,
+            saved_work_area: None,
+        }
     }
 
     pub fn sync(&mut self, want_hidden: bool) {
         if want_hidden != self.hidden {
-            set_windows_taskbar_hidden(want_hidden);
+            if want_hidden {
+                self.saved_work_area = capture_restore_work_area();
+                set_windows_taskbar_hidden(true);
+                expand_work_area_full_screen();
+            } else {
+                set_windows_taskbar_hidden(false);
+                if let Some(wa) = self.saved_work_area.take() {
+                    apply_work_area(wa, true);
+                } else {
+                    restore_work_area_from_taskbar();
+                }
+            }
             self.hidden = want_hidden;
         }
     }
@@ -158,11 +218,17 @@ impl TaskbarGuard {
     pub fn reapply_if_hidden(&self) {
         if self.hidden {
             set_windows_taskbar_hidden(true);
+            expand_work_area_full_screen();
         }
     }
 
     pub fn restore(&mut self) {
         set_windows_taskbar_hidden(false);
+        if let Some(wa) = self.saved_work_area.take() {
+            apply_work_area(wa, true);
+        } else {
+            restore_work_area_from_taskbar();
+        }
         self.hidden = false;
     }
 }
@@ -170,11 +236,145 @@ impl TaskbarGuard {
 impl Drop for TaskbarGuard {
     fn drop(&mut self) {
         if self.hidden {
-            restore_windows_taskbar();
+            set_windows_taskbar_hidden(false);
+            if let Some(wa) = self.saved_work_area.take() {
+                apply_work_area(wa, true);
+            } else {
+                restore_work_area_from_taskbar();
+            }
             self.hidden = false;
         }
     }
 }
+
+#[cfg(windows)]
+fn get_primary_work_area() -> Option<[i32; 4]> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let mut rc = RECT::default();
+    unsafe {
+        if SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut rc as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok()
+        {
+            Some([rc.left, rc.top, rc.right, rc.bottom])
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(windows)]
+fn apply_work_area(wa: [i32; 4], broadcast: bool) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPI_SETWORKAREA,
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+
+    let mut rc = RECT {
+        left: wa[0],
+        top: wa[1],
+        right: wa[2],
+        bottom: wa[3],
+    };
+    let flags = if broadcast {
+        SPIF_SENDCHANGE
+    } else {
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0)
+    };
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETWORKAREA,
+            0,
+            Some(&mut rc as *mut _ as *mut _),
+            flags,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_work_area(_wa: [i32; 4], _broadcast: bool) {}
+
+#[cfg(windows)]
+fn get_taskbar_rect() -> Option<[i32; 4]> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+
+    let cls: Vec<u16> = "Shell_TrayWnd\0".encode_utf16().collect();
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()).ok()?;
+        if hwnd.0.is_null() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc).ok()?;
+        Some([rc.left, rc.top, rc.right, rc.bottom])
+    }
+}
+
+#[cfg(windows)]
+fn capture_restore_work_area() -> Option<[i32; 4]> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let orig = get_primary_work_area()?;
+    if orig[3] >= sh && orig[1] <= 0 && orig[0] <= 0 && orig[2] >= sw {
+        // Previous hard kill may have left work area expanded; derive from taskbar rect.
+        if let Some(tb) = get_taskbar_rect() {
+            return Some(compute_restored_work_area(sw, sh, tb));
+        }
+    }
+    Some(orig)
+}
+
+#[cfg(not(windows))]
+fn capture_restore_work_area() -> Option<[i32; 4]> {
+    None
+}
+
+#[cfg(windows)]
+fn expand_work_area_full_screen() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    if sw > 0 && sh > 0 {
+        // Skip SPIF_SENDCHANGE on expand so Windows 11 Explorer does not immediately reclaim taskbar height.
+        apply_work_area([0, 0, sw, sh], false);
+    }
+}
+
+#[cfg(not(windows))]
+fn expand_work_area_full_screen() {}
+
+#[cfg(windows)]
+fn restore_work_area_from_taskbar() {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let Some(cur) = get_primary_work_area() else {
+        return;
+    };
+    if cur[3] >= sh && cur[1] <= 0 && cur[0] <= 0 && cur[2] >= sw {
+        if let Some(tb) = get_taskbar_rect() {
+            let target = compute_restored_work_area(sw, sh, tb);
+            if target != cur {
+                apply_work_area(target, true);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn restore_work_area_from_taskbar() {}
 
 #[cfg(windows)]
 pub fn set_windows_taskbar_hidden(hidden: bool) {
@@ -196,6 +396,7 @@ pub fn set_windows_taskbar_hidden(_hidden: bool) {}
 
 pub fn restore_windows_taskbar() {
     set_windows_taskbar_hidden(false);
+    restore_work_area_from_taskbar();
 }
 
 #[cfg(windows)]
@@ -223,22 +424,15 @@ pub fn launch_app(exe_path: &str) {
 pub fn launch_app(_exe_path: &str) {}
 
 #[cfg(windows)]
-pub fn activate_or_minimize_app(hwnds: &[isize], is_foreground: bool) {
+pub fn focus_window(hwnd_raw: isize) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_MINIMIZE, SW_RESTORE,
+        IsIconic, IsWindow, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
-    let Some(&first) = hwnds.first() else {
-        return;
-    };
-    let hwnd = HWND(first as *mut _);
+    let hwnd = HWND(hwnd_raw as *mut _);
     unsafe {
         if !IsWindow(hwnd).as_bool() {
-            return;
-        }
-        if is_foreground && hwnds.len() == 1 {
-            let _ = ShowWindow(hwnd, SW_MINIMIZE);
             return;
         }
         if IsIconic(hwnd).as_bool() {
@@ -249,22 +443,43 @@ pub fn activate_or_minimize_app(hwnds: &[isize], is_foreground: bool) {
 }
 
 #[cfg(not(windows))]
-pub fn activate_or_minimize_app(_hwnds: &[isize], _is_foreground: bool) {}
+pub fn focus_window(_hwnd_raw: isize) {}
 
 #[cfg(windows)]
-pub fn close_app_windows(hwnds: &[isize]) {
+pub fn activate_or_minimize_app(hwnd_raw: isize, is_foreground: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, ShowWindow, SW_MINIMIZE};
+
+    let hwnd = HWND(hwnd_raw as *mut _);
+    unsafe {
+        if !IsWindow(hwnd).as_bool() {
+            return;
+        }
+        if is_foreground {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            return;
+        }
+    }
+    focus_window(hwnd_raw);
+}
+
+#[cfg(not(windows))]
+pub fn activate_or_minimize_app(_hwnd_raw: isize, _is_foreground: bool) {}
+
+#[cfg(windows)]
+pub fn close_app_windows(windows: &[AppWindow]) {
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
     unsafe {
-        for &raw in hwnds {
-            let _ = PostMessageW(HWND(raw as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+        for w in windows {
+            let _ = PostMessageW(HWND(w.hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
     }
 }
 
 #[cfg(not(windows))]
-pub fn close_app_windows(_hwnds: &[isize]) {}
+pub fn close_app_windows(_windows: &[AppWindow]) {}
 
 pub struct DockService {
     _cmd_tx: Sender<()>,
@@ -277,14 +492,22 @@ impl DockService {
             let mut prev_order: Vec<String> = Vec::new();
             let mut last_sig = String::new();
             loop {
-                let (raw, fg_exe) = scan_running_windows();
+                let (raw, fg_exe, fg_hwnd) = scan_running_windows();
                 let apps = merge_running_apps(&mut prev_order, raw);
-                let mut sig = fg_exe.clone().unwrap_or_default();
+                let mut sig = format!(
+                    "{}#{}",
+                    fg_exe.as_deref().unwrap_or(""),
+                    fg_hwnd.unwrap_or(0)
+                );
                 for a in &apps {
                     sig.push('|');
                     sig.push_str(&exe_key(&a.exe_path));
-                    sig.push(':');
-                    sig.push_str(&a.hwnds.len().to_string());
+                    for w in &a.windows {
+                        sig.push(':');
+                        sig.push_str(&w.hwnd.to_string());
+                        sig.push('=');
+                        sig.push_str(&w.title);
+                    }
                 }
                 if sig != last_sig {
                     last_sig = sig;
@@ -292,6 +515,7 @@ impl DockService {
                         .send(AppEvent::DockAppsUpdated {
                             apps,
                             foreground_exe: fg_exe,
+                            foreground_hwnd: fg_hwnd,
                         })
                         .is_err()
                     {
@@ -309,19 +533,19 @@ impl DockService {
 }
 
 #[cfg(windows)]
-fn scan_running_windows() -> (Vec<(String, isize)>, Option<String>) {
+fn scan_running_windows() -> (Vec<(String, isize, String)>, Option<String>, Option<isize>) {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
     use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-        GetWindowTextLengthW, GetWindowThreadProcessId, IsWindowVisible, GWL_EXSTYLE, GW_OWNER,
-        WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+        GWL_EXSTYLE, GW_OWNER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
     };
 
     struct Ctx {
         self_pid: u32,
-        out: Vec<(String, isize)>,
+        out: Vec<(String, isize, String)>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -376,8 +600,15 @@ fn scan_running_windows() -> (Vec<(String, isize)>, Option<String>) {
                 return BOOL(1);
             }
         }
+        let mut title_buf = [0u16; 128];
+        let tlen = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if tlen > 0 {
+            String::from_utf16_lossy(&title_buf[..tlen as usize])
+        } else {
+            String::new()
+        };
         if let Some(exe) = crate::services::process_exe_full_path(pid) {
-            ctx.out.push((exe, hwnd.0 as isize));
+            ctx.out.push((exe, hwnd.0 as isize, title));
         }
         BOOL(1)
     }
@@ -386,27 +617,30 @@ fn scan_running_windows() -> (Vec<(String, isize)>, Option<String>) {
         self_pid: unsafe { GetCurrentProcessId() },
         out: Vec::new(),
     };
-    let fg_exe = unsafe {
+    let (fg_exe, fg_hwnd) = unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
         let fg = GetForegroundWindow();
         if fg.0.is_null() {
-            None
+            (None, None)
         } else {
             let mut pid = 0u32;
             GetWindowThreadProcessId(fg, Some(&mut pid));
             if pid == 0 || pid == ctx.self_pid {
-                None
+                (None, None)
             } else {
-                crate::services::process_exe_full_path(pid).map(|p| exe_key(&p))
+                (
+                    crate::services::process_exe_full_path(pid).map(|p| exe_key(&p)),
+                    Some(fg.0 as isize),
+                )
             }
         }
     };
-    (ctx.out, fg_exe)
+    (ctx.out, fg_exe, fg_hwnd)
 }
 
 #[cfg(not(windows))]
-fn scan_running_windows() -> (Vec<(String, isize)>, Option<String>) {
-    (Vec::new(), None)
+fn scan_running_windows() -> (Vec<(String, isize, String)>, Option<String>, Option<isize>) {
+    (Vec::new(), None, None)
 }
 
 #[cfg(windows)]
@@ -586,31 +820,64 @@ mod tests {
     }
 
     #[test]
-    fn merge_running_apps_preserves_stable_order() {
+    fn merge_running_apps_preserves_stable_order_and_titles() {
         let mut order = Vec::new();
         let first = merge_running_apps(
             &mut order,
             vec![
-                ("C:\\Apps\\a.exe".to_string(), 1),
-                ("C:\\Apps\\b.exe".to_string(), 2),
-                ("C:\\APPS\\A.EXE".to_string(), 3),
+                ("C:\\Apps\\a.exe".to_string(), 1, "  One  ".to_string()),
+                ("C:\\Apps\\b.exe".to_string(), 2, "".to_string()),
+                ("C:\\APPS\\A.EXE".to_string(), 3, "Two".to_string()),
+                ("C:\\Apps\\a.exe".to_string(), 1, "Dup".to_string()),
             ],
         );
         assert_eq!(first.len(), 2);
-        assert_eq!(first[0].hwnds, vec![1, 3]);
-        assert_eq!(first[1].hwnds, vec![2]);
+        assert_eq!(
+            first[0].windows,
+            vec![
+                AppWindow {
+                    hwnd: 1,
+                    title: "One".to_string()
+                },
+                AppWindow {
+                    hwnd: 3,
+                    title: "Two".to_string()
+                },
+            ]
+        );
+        assert_eq!(first[1].windows[0].title, "B");
 
         let second = merge_running_apps(
             &mut order,
             vec![
-                ("C:\\Apps\\b.exe".to_string(), 2),
-                ("C:\\Apps\\c.exe".to_string(), 4),
-                ("C:\\Apps\\a.exe".to_string(), 1),
+                ("C:\\Apps\\b.exe".to_string(), 2, "B2".to_string()),
+                ("C:\\Apps\\c.exe".to_string(), 4, "C".to_string()),
+                ("C:\\Apps\\a.exe".to_string(), 1, "One".to_string()),
             ],
         );
         assert_eq!(
             second.iter().map(|a| a.exe_path.as_str()).collect::<Vec<_>>(),
             vec!["C:\\Apps\\a.exe", "C:\\Apps\\b.exe", "C:\\Apps\\c.exe"]
+        );
+    }
+
+    #[test]
+    fn compute_restored_work_area_handles_all_taskbar_edges() {
+        assert_eq!(
+            compute_restored_work_area(1920, 1080, [0, 1032, 1920, 1080]),
+            [0, 0, 1920, 1032]
+        );
+        assert_eq!(
+            compute_restored_work_area(1920, 1080, [0, 0, 1920, 48]),
+            [0, 48, 1920, 1080]
+        );
+        assert_eq!(
+            compute_restored_work_area(1920, 1080, [0, 0, 64, 1080]),
+            [64, 0, 1920, 1080]
+        );
+        assert_eq!(
+            compute_restored_work_area(1920, 1080, [1856, 0, 1920, 1080]),
+            [0, 0, 1856, 1080]
         );
     }
 }

@@ -94,7 +94,6 @@ pub struct RenderFrameOutput {
 }
 
 pub struct IslandRenderer {
-    fmt_slim: IDWriteTextFormat,
     fmt_clock: IDWriteTextFormat,
     fmt_body: IDWriteTextFormat,
     fmt_body_med: IDWriteTextFormat,
@@ -160,7 +159,6 @@ impl IslandRenderer {
         let c = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
         let n = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
         Ok(Self {
-            fmt_slim: make_fmt(11.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, c, false)?,
             fmt_clock: make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, c, false)?,
             fmt_body: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
             fmt_body_med: make_fmt(12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
@@ -252,8 +250,8 @@ impl IslandRenderer {
         let is_notch = state.config.island.style == IslandStyle::FlushNotch;
         let flush_top = is_notch || state.current_mode == IslandMode::Slim;
         let pill_w = state.width_spring.value.max(64.0).min(win_w - 8.0);
-        let pill_h = state.height_spring.value.max(18.0);
-        let radius = state.radius_spring.value.min(pill_h * 0.5).max(8.0);
+        let pill_h = state.height_spring.value.max(8.0);
+        let radius = state.radius_spring.value.min(pill_h * 0.5).max(4.0);
 
         let left = (win_w - pill_w) * 0.5;
         let top = if flush_top { 0.0 } else { 2.0 };
@@ -341,31 +339,29 @@ impl IslandRenderer {
 
             match state.current_mode {
                 IslandMode::Slim => {
-                    let focus_run = state.focus.is_running();
-                    let clock = if focus_run {
-                        state.focus.format_mmss()
-                    } else {
-                        now_local.format("%H:%M").to_string()
-                    };
                     let live = state.has_live_indicator(now_dt);
-                    if live {
-                        brush.SetColor(&color(ACCENT_EMERALD, 1.0));
-                        ctx.FillEllipse(
-                            &D2D1_ELLIPSE {
-                                point: D2D_POINT_2F { x: pill_rect.left + 12.0, y: (pill_rect.top + pill_rect.bottom) * 0.5 },
-                                radiusX: 2.5,
-                                radiusY: 2.5,
-                            },
-                            &brush,
-                        );
-                    }
-                    let tr = D2D_RECT_F {
-                        left: pill_rect.left + if live { 15.0 } else { 4.0 },
-                        top: pill_rect.top,
-                        right: pill_rect.right - 4.0,
-                        bottom: pill_rect.bottom,
+                    let (handle_hex, handle_alpha) = if live {
+                        (ACCENT_EMERALD, 0.95)
+                    } else {
+                        (TEXT_PRIMARY, 0.42)
                     };
-                    self.draw_tabular_text(ctx, dw, &clock, &self.fmt_slim, tr, &brush, if focus_run { ACCENT_EMERALD } else { TEXT_PRIMARY });
+                    let cx = (pill_rect.left + pill_rect.right) * 0.5;
+                    let cy = (pill_rect.top + pill_rect.bottom) * 0.5;
+                    let handle = D2D_RECT_F {
+                        left: cx - 14.0,
+                        top: cy - 1.25,
+                        right: cx + 14.0,
+                        bottom: cy + 1.25,
+                    };
+                    brush.SetColor(&color(handle_hex, handle_alpha));
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: handle,
+                            radiusX: 1.25,
+                            radiusY: 1.25,
+                        },
+                        &brush,
+                    );
                     hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand });
                 }
                 IslandMode::Standby => {

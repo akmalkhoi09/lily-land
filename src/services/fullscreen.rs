@@ -22,17 +22,31 @@ pub fn is_browser_exe(basename: &str) -> bool {
     BROWSER_EXES.contains(&low.as_str())
 }
 
+pub fn compute_window_states(
+    zoomed: bool,
+    is_browser: bool,
+    covers_monitor: bool,
+    has_frame: bool,
+    quns_fs: bool,
+) -> (bool, bool, bool) {
+    let is_fs = quns_fs || (covers_monitor && !(zoomed && has_frame));
+    let is_maximized = zoomed && !is_fs;
+    let is_browser_maximized = is_maximized && is_browser;
+    (is_fs, is_maximized, is_browser_maximized)
+}
+
 pub fn spawn_fullscreen_watcher(
     island_hwnd_raw: isize,
     app_tx: Sender<AppEvent>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut last_fs = false;
-        let mut last_slim = false;
+        let mut last_max = false;
+        let mut last_browser_max = false;
         let mut last_hwnd: isize = 0;
         let mut last_is_browser = false;
         loop {
-            let (current_fs, current_slim) =
+            let (current_fs, current_max, current_browser_max) =
                 sample_foreground_state(island_hwnd_raw, &mut last_hwnd, &mut last_is_browser);
             if current_fs != last_fs {
                 last_fs = current_fs;
@@ -40,9 +54,21 @@ pub fn spawn_fullscreen_watcher(
                     break;
                 }
             }
-            if current_slim != last_slim {
-                last_slim = current_slim;
-                if app_tx.send(AppEvent::SlimContextChanged(current_slim)).is_err() {
+            if current_max != last_max {
+                last_max = current_max;
+                if app_tx
+                    .send(AppEvent::MaximizedWindowChanged(current_max))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            if current_browser_max != last_browser_max {
+                last_browser_max = current_browser_max;
+                if app_tx
+                    .send(AppEvent::SlimContextChanged(current_browser_max))
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -70,7 +96,7 @@ fn sample_foreground_state(
     island_hwnd_raw: isize,
     last_hwnd: &mut isize,
     last_is_browser: &mut bool,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
     use windows::Win32::Graphics::Gdi::{
@@ -83,7 +109,7 @@ fn sample_foreground_state(
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetForegroundWindow, GetWindowLongW, GetWindowRect,
         GetWindowThreadProcessId, IsWindowVisible, IsZoomed, GWL_STYLE, MONITORINFOF_PRIMARY,
-        WS_CAPTION,
+        WS_CAPTION, WS_THICKFRAME,
     };
 
     unsafe {
@@ -115,10 +141,10 @@ fn sample_foreground_state(
         };
 
         if fg.0.is_null() || fg_raw == island_hwnd_raw || !IsWindowVisible(fg).as_bool() {
-            return (quns_fs, false);
+            return (quns_fs, false, false);
         }
         if !on_primary {
-            return (false, false);
+            return (false, false, false);
         }
 
         let mut class_buf = [0u16; 64];
@@ -126,7 +152,7 @@ fn sample_foreground_state(
         if len > 0 {
             let cls = String::from_utf16_lossy(&class_buf[..len as usize]);
             if is_shell_or_self(&cls) {
-                return (false, false);
+                return (false, false, false);
             }
         }
 
@@ -138,7 +164,7 @@ fn sample_foreground_state(
         let mon_rect = if !mon.is_invalid() && GetMonitorInfoW(mon, &mut mi).as_bool() {
             mi.rcMonitor
         } else {
-            return (quns_fs, false);
+            return (quns_fs, false, false);
         };
 
         let mut rect = RECT::default();
@@ -151,21 +177,18 @@ fn sample_foreground_state(
         .is_ok()
             || GetWindowRect(fg, &mut rect).is_ok();
         if !got_rect {
-            return (quns_fs, false);
+            return (quns_fs, false, false);
         }
 
         let zoomed = IsZoomed(fg).as_bool();
         let style = GetWindowLongW(fg, GWL_STYLE) as u32;
-        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        let has_frame = (style & (WS_CAPTION.0 | WS_THICKFRAME.0)) != 0;
         let covers_monitor = rect.left <= mon_rect.left + 1
             && rect.top <= mon_rect.top + 1
             && rect.right >= mon_rect.right - 2
             && rect.bottom >= mon_rect.bottom - 2;
-        let is_fs = quns_fs || (covers_monitor && !(zoomed && has_caption));
 
-        let is_slim = if zoomed {
-            true
-        } else if rect.top <= mon_rect.top + 40 {
+        if zoomed {
             if fg_raw != *last_hwnd {
                 *last_hwnd = fg_raw;
                 let mut pid = 0u32;
@@ -173,12 +196,10 @@ fn sample_foreground_state(
                 *last_is_browser = crate::services::process_exe_basename(pid)
                     .is_some_and(|b| is_browser_exe(&b));
             }
-            *last_is_browser
+            compute_window_states(true, *last_is_browser, covers_monitor, has_frame, quns_fs)
         } else {
-            false
-        };
-
-        (is_fs, is_slim)
+            compute_window_states(false, false, covers_monitor, has_frame, quns_fs)
+        }
     }
 }
 
@@ -187,8 +208,8 @@ fn sample_foreground_state(
     _island_hwnd_raw: isize,
     _last_hwnd: &mut isize,
     _last_is_browser: &mut bool,
-) -> (bool, bool) {
-    (false, false)
+) -> (bool, bool, bool) {
+    (false, false, false)
 }
 
 #[cfg(test)]
@@ -204,5 +225,19 @@ mod tests {
         assert!(is_browser_exe("zen.exe"));
         assert!(!is_browser_exe("notepad.exe"));
         assert!(!is_browser_exe("spotify.exe"));
+    }
+
+    #[test]
+    fn compute_window_states_distinguishes_browser_maximized_and_fullscreen() {
+        // Maximized browser covering full monitor with frame -> not fullscreen, maximized & browser-slim.
+        assert_eq!(compute_window_states(true, true, true, true, false), (false, true, true));
+        // Unmaximized browser -> neither maximized nor browser-slim.
+        assert_eq!(compute_window_states(false, true, false, true, false), (false, false, false));
+        // Maximized Telegram / non-browser -> maximized (for Dock), NOT browser-slim (for Island).
+        assert_eq!(compute_window_states(true, false, true, true, false), (false, true, false));
+        // Borderless fullscreen game -> fullscreen, not maximized.
+        assert_eq!(compute_window_states(false, false, true, false, false), (true, false, false));
+        // QUNS fullscreen overrides zoomed browser.
+        assert_eq!(compute_window_states(true, true, true, true, true), (true, false, false));
     }
 }

@@ -113,6 +113,7 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
         unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
     let mut snap = read_full_snapshot(enumerator.as_ref());
     let _ = app_tx.send(AppEvent::ControlsUpdated(snap.clone()));
+    let mut tick: u32 = 0;
 
     loop {
         match rx.recv_timeout(Duration::from_millis(800)) {
@@ -188,17 +189,28 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
+                tick = tick.wrapping_add(1);
                 if enumerator.is_none() {
                     enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
                 }
+                let prev = snap.clone();
                 let (mic_active, mic_muted, mic_app) = read_mic_status(enumerator.as_ref());
-                if mic_active != snap.mic_active
-                    || mic_muted != snap.mic_muted
-                    || mic_app != snap.mic_app
-                {
-                    snap.mic_active = mic_active;
-                    snap.mic_muted = mic_muted;
-                    snap.mic_app = mic_app;
+                snap.mic_active = mic_active;
+                snap.mic_muted = mic_muted;
+                snap.mic_app = mic_app;
+                if tick % 3 == 0 {
+                    if let Some((vol, muted)) = read_system_volume() {
+                        snap.volume_pct = vol;
+                        snap.muted = muted;
+                    }
+                    let (bat_pct, charging) = read_battery_status();
+                    snap.battery_pct = bat_pct;
+                    snap.battery_charging = charging;
+                }
+                if tick % 10 == 0 {
+                    snap.wifi_label = read_wifi_ssid();
+                }
+                if snap != prev {
                     if app_tx.send(AppEvent::ControlsUpdated(snap.clone())).is_err() {
                         break;
                     }
