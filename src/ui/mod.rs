@@ -20,7 +20,10 @@ use tray::{TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RELOAD_CONFIG, CMD_TOGGLE_
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{
+    CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn,
+    RGN_AND,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -60,6 +63,7 @@ pub struct AppController {
 
     last_pill_rect: D2D_RECT_F,
     last_pill_radius: f32,
+    last_rgn_key: Option<(i32, i32, i32, i32, i32, bool)>,
     last_hits: Vec<HitRegion>,
     last_frame_at: Instant,
     anim_timer_running: bool,
@@ -88,6 +92,47 @@ fn os_reduced_motion() -> bool {
         );
     }
     !anim_enabled.as_bool()
+}
+
+fn pill_region_key(
+    rect: D2D_RECT_F,
+    radius: f32,
+    is_notch: bool,
+) -> (i32, i32, i32, i32, i32, bool) {
+    let l = (rect.left.floor() as i32 - 1).max(0);
+    let t = if is_notch {
+        0
+    } else {
+        (rect.top.floor() as i32 - 1).max(0)
+    };
+    let r = rect.right.ceil() as i32 + 2;
+    let b = rect.bottom.ceil() as i32 + 2;
+    let rad = radius.ceil() as i32;
+    (l, t, r, b, rad, is_notch)
+}
+
+fn apply_pill_window_region(hwnd: HWND, key: (i32, i32, i32, i32, i32, bool)) {
+    let (l, t, r, b, rad, is_notch) = key;
+    let diam = (rad * 2).max(2);
+    unsafe {
+        if is_notch {
+            let rr = CreateRoundRectRgn(l, t - rad, r, b, diam, diam);
+            let clip = CreateRectRgn(l, t, r, b);
+            let combined = CreateRectRgn(0, 0, 1, 1);
+            CombineRgn(combined, rr, clip, RGN_AND);
+            let _ = DeleteObject(rr);
+            let _ = DeleteObject(clip);
+            // Windows takes ownership of `combined` on success.
+            if SetWindowRgn(hwnd, combined, false) == 0 {
+                let _ = DeleteObject(combined);
+            }
+        } else {
+            let rgn = CreateRoundRectRgn(l, t, r, b, diam, diam);
+            if SetWindowRgn(hwnd, rgn, false) == 0 {
+                let _ = DeleteObject(rgn);
+            }
+        }
+    }
 }
 
 fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
@@ -195,6 +240,13 @@ impl AppController {
         self.last_pill_rect = out.pill_rect;
         self.last_pill_radius = out.corner_radius;
         self.last_hits = out.hits;
+
+        let is_notch = self.state.config.island.style == IslandStyle::FlushNotch;
+        let rgn_key = pill_region_key(out.pill_rect, out.corner_radius, is_notch);
+        if self.last_rgn_key != Some(rgn_key) {
+            apply_pill_window_region(self.hwnd, rgn_key);
+            self.last_rgn_key = Some(rgn_key);
+        }
 
         if let Ok(device_lost) = self.dcomp.end_draw_and_present() {
             if device_lost {
@@ -485,6 +537,7 @@ pub fn run_app(
         notif_svc,
         last_pill_rect: D2D_RECT_F::default(),
         last_pill_radius: 15.0,
+        last_rgn_key: None,
         last_hits: Vec::new(),
         last_frame_at: Instant::now(),
         anim_timer_running: false,
