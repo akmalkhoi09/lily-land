@@ -108,29 +108,6 @@ fn run_notification_worker(
     let mut primed = false;
 
     loop {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            match cmd {
-                NotificationCommand::Dismiss(id) => {
-                    if let Some(l) = &listener {
-                        let _ = l.RemoveNotification(id);
-                    }
-                }
-                NotificationCommand::FocusApp { app_id, app_name } => {
-                    focus_app_window(&app_id, &app_name);
-                }
-                NotificationCommand::RefreshAccess => {
-                    let (new_l, new_a) = request_listener();
-                    listener = new_l;
-                    if new_a != access {
-                        access = new_a;
-                        let _ = app_tx.send(AppEvent::NotificationAccessChanged(access.clone()));
-                    }
-                    seen_ids.clear();
-                    primed = false;
-                }
-            }
-        }
-
         if let Some(l) = &listener {
             if let Ok(op) = l.GetNotificationsAsync(NotificationKinds::Toast) {
                 if let Ok(list) = op.get() {
@@ -159,6 +136,7 @@ fn run_notification_worker(
                             .and_then(|a| a.DisplayInfo().ok())
                             .and_then(|d| d.DisplayName().ok())
                             .map(|s| s.to_string_lossy())
+                            .filter(|s| !s.trim().is_empty())
                             .unwrap_or_else(|| app_id.clone());
 
                         let ignored = ignored_apps
@@ -219,26 +197,80 @@ fn run_notification_worker(
             }
         }
 
-        thread::sleep(Duration::from_millis(800));
+        match cmd_rx.recv_timeout(Duration::from_millis(800)) {
+            Ok(cmd) => {
+                let mut pending = Some(cmd);
+                while let Some(c) = pending.take().or_else(|| cmd_rx.try_recv().ok()) {
+                    match c {
+                        NotificationCommand::Dismiss(id) => {
+                            if let Some(l) = &listener {
+                                let _ = l.RemoveNotification(id);
+                            }
+                        }
+                        NotificationCommand::FocusApp { app_id, app_name } => {
+                            focus_app_window(&app_id, &app_name);
+                        }
+                        NotificationCommand::RefreshAccess => {
+                            let (new_l, new_a) = request_listener();
+                            listener = new_l;
+                            if new_a != access {
+                                access = new_a;
+                                let _ = app_tx.send(AppEvent::NotificationAccessChanged(access.clone()));
+                            }
+                            seen_ids.clear();
+                            primed = false;
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
     }
+}
+
+pub(crate) fn extract_focus_tokens(app_id: &str, app_name: &str) -> (Option<String>, Option<String>) {
+    fn is_generic(tok: &str) -> bool {
+        tok.len() < 3 || matches!(tok, "app" | "exe" | "applicationframehost")
+    }
+    let id_token = app_id
+        .split(['\\', '/', '!'])
+        .filter_map(|seg| {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let lower = trimmed.to_ascii_lowercase();
+            let base = lower.strip_suffix(".exe").unwrap_or(&lower);
+            // For package AUMIDs like `5319275A.WhatsAppDesktop_xxx`, pick the largest non-generic part.
+            base.split('.').rfind(|p| !is_generic(p)).map(|p| {
+                p.split('_').next().unwrap_or(p).to_string()
+            })
+        })
+        .filter(|t| !is_generic(t))
+        .next_back();
+    let name_clean = app_name.trim().to_ascii_lowercase();
+    let name_token = if is_generic(&name_clean) {
+        None
+    } else {
+        Some(name_clean)
+    };
+    (id_token, name_token)
 }
 
 #[cfg(windows)]
 fn focus_app_window(app_id: &str, app_name: &str) {
-    use windows::core::PWSTR;
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
-        SetForegroundWindow, ShowWindow, SW_RESTORE,
+        EnumWindows, GetClassNameW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+        IsWindowVisible, SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     struct SearchCtx {
-        needle_id: String,
-        needle_name: String,
+        self_pid: u32,
+        needle_id: Option<String>,
+        needle_name: Option<String>,
         found: Option<HWND>,
     }
 
@@ -246,6 +278,19 @@ fn focus_app_window(app_id: &str, app_name: &str) {
         let ctx = &mut *(lparam.0 as *mut SearchCtx);
         if !IsWindowVisible(hwnd).as_bool() {
             return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == ctx.self_pid {
+            return BOOL(1);
+        }
+        let mut cls_buf = [0u16; 64];
+        let clen = GetClassNameW(hwnd, &mut cls_buf);
+        if clen > 0 {
+            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
+            if matches!(cls.as_str(), "LilyLandIsland" | "LilyLandDashboard") {
+                return BOOL(1);
+            }
         }
         let mut title_buf = [0u16; 256];
         let tlen = GetWindowTextW(hwnd, &mut title_buf);
@@ -258,36 +303,18 @@ fn focus_app_window(app_id: &str, app_name: &str) {
             return BOOL(1);
         }
 
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let proc_name = if pid != 0 {
-            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut buf = [0u16; 512];
-                let mut size = buf.len() as u32;
-                let ok = QueryFullProcessImageNameW(
-                    handle,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(buf.as_mut_ptr()),
-                    &mut size,
-                )
-                .is_ok();
-                let _ = windows::Win32::Foundation::CloseHandle(handle);
-                if ok {
-                    let full = String::from_utf16_lossy(&buf[..size as usize]).to_ascii_lowercase();
-                    full.rsplit('\\').next().unwrap_or("").to_string()
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
-        };
+        let proc_name = crate::services::process_exe_basename(pid)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
 
-        let matched = (!ctx.needle_name.is_empty()
-            && (title.contains(&ctx.needle_name) || proc_name.contains(&ctx.needle_name)))
-            || (!ctx.needle_id.is_empty() && proc_name.contains(&ctx.needle_id));
+        let matched = ctx
+            .needle_name
+            .as_deref()
+            .is_some_and(|n| title.contains(n) || proc_name.contains(n))
+            || ctx
+                .needle_id
+                .as_deref()
+                .is_some_and(|id| proc_name.contains(id));
         if matched {
             ctx.found = Some(hwnd);
             return BOOL(0);
@@ -295,26 +322,45 @@ fn focus_app_window(app_id: &str, app_name: &str) {
         BOOL(1)
     }
 
-    let id_token = app_id
-        .rsplit(['.', '\\', '!'])
-        .next()
-        .unwrap_or(app_id)
-        .trim()
-        .to_ascii_lowercase();
-    let name_token = app_name.trim().to_ascii_lowercase();
+    let (needle_id, needle_name) = extract_focus_tokens(app_id, app_name);
+    if needle_id.is_none() && needle_name.is_none() {
+        return;
+    }
 
     let mut ctx = SearchCtx {
-        needle_id: id_token,
-        needle_name: name_token,
+        self_pid: unsafe { GetCurrentProcessId() },
+        needle_id,
+        needle_name,
         found: None,
     };
 
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut _ as isize));
         if let Some(hwnd) = ctx.found {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_focus_tokens_skips_exe_and_app_noise() {
+        assert_eq!(
+            extract_focus_tokens("C:\\Users\\a\\Discord.exe", "Discord"),
+            (Some("discord".to_string()), Some("discord".to_string()))
+        );
+        assert_eq!(
+            extract_focus_tokens("5319275A.WhatsAppDesktop_cv1g1gvanyjgm!App", "WhatsApp"),
+            (Some("whatsappdesktop".to_string()), Some("whatsapp".to_string()))
+        );
+        assert_eq!(extract_focus_tokens("Spotify.exe", ""), (Some("spotify".to_string()), None));
+        assert_eq!(extract_focus_tokens("App", "ex"), (None, None));
     }
 }
 

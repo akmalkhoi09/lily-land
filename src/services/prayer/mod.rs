@@ -109,7 +109,7 @@ pub fn next_prayer_status(
         next_name,
         next_time,
         remaining_secs,
-        in_countdown: remaining_secs <= countdown_minutes as i64 * 60,
+        in_countdown: remaining_secs > 0 && remaining_secs <= countdown_minutes as i64 * 60,
         arrived_now,
     }
 }
@@ -195,34 +195,25 @@ fn run_prayer_worker(
     app_tx: Sender<AppEvent>,
 ) {
     let mut loaded_key: Option<(String, i32, u32, u32)> = None;
+    let mut loaded_source = PrayerSource::OfflineKemenagFallback;
+    let mut last_offline_retry: Option<std::time::Instant> = None;
     let mut today_sched: Option<DailyPrayerSchedule> = None;
     let mut tomorrow_sched: Option<DailyPrayerSchedule> = None;
     let mut last_fired: Option<(NaiveDate, PrayerName)> = None;
 
     loop {
-        while let Ok(cmd) = rx.try_recv() {
-            match cmd {
-                PrayerWorkerCmd::UpdateConfig(new_cfg) => {
-                    if new_cfg.city_id != cfg.city_id
-                        || (new_cfg.latitude - cfg.latitude).abs() > 1e-6
-                        || (new_cfg.longitude - cfg.longitude).abs() > 1e-6
-                        || new_cfg.timezone_offset_hours != cfg.timezone_offset_hours
-                    {
-                        loaded_key = None;
-                    }
-                    cfg = new_cfg;
-                }
-            }
-        }
-
         if cfg.enabled {
             let now: DateTime<Local> = Local::now();
             let today = now.date_naive();
             let tomorrow = today + ChronoDuration::days(1);
             let key = (cfg.city_id.clone(), today.year(), today.month(), today.day());
+            let offline_retry_due = loaded_source == PrayerSource::OfflineKemenagFallback
+                && last_offline_retry
+                    .map(|t| t.elapsed() >= Duration::from_secs(900))
+                    .unwrap_or(true);
 
-            if loaded_key.as_ref() != Some(&key) {
-                let (days, src, err) =
+            if loaded_key.as_ref() != Some(&key) || offline_retry_due {
+                let (days, src, _err) =
                     load_month_with_fallback(&cache_root, &cfg, today.year(), today.month());
 
                 let t_sched = days
@@ -261,13 +252,18 @@ fn run_prayer_worker(
                 today_sched = Some(t_sched.clone());
                 tomorrow_sched = Some(tm_sched.clone());
                 loaded_key = Some(key);
+                loaded_source = src;
+                last_offline_retry = if src == PrayerSource::OfflineKemenagFallback {
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
 
                 if app_tx
                     .send(AppEvent::PrayerScheduleUpdated {
                         today: t_sched,
                         tomorrow: tm_sched,
                         source: src,
-                        error: err,
                     })
                     .is_err()
                 {
@@ -292,7 +288,33 @@ fn run_prayer_worker(
             }
         }
 
-        thread::sleep(Duration::from_secs(1));
+        let wait = if cfg.enabled {
+            Duration::from_secs(10)
+        } else {
+            Duration::from_secs(60)
+        };
+        match rx.recv_timeout(wait) {
+            Ok(cmd) => {
+                let mut pending = Some(cmd);
+                while let Some(c) = pending.take().or_else(|| rx.try_recv().ok()) {
+                    match c {
+                        PrayerWorkerCmd::UpdateConfig(new_cfg) => {
+                            if new_cfg.city_id != cfg.city_id
+                                || (new_cfg.latitude - cfg.latitude).abs() > 1e-6
+                                || (new_cfg.longitude - cfg.longitude).abs() > 1e-6
+                                || new_cfg.timezone_offset_hours != cfg.timezone_offset_hours
+                            {
+                                loaded_key = None;
+                                last_offline_retry = None;
+                            }
+                            cfg = new_cfg;
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
@@ -365,5 +387,20 @@ mod tests {
         assert_eq!(status.next_name, PrayerName::Subuh);
         assert_eq!(status.next_time, NaiveTime::from_hms_opt(4, 15, 0).unwrap());
         assert_eq!(status.remaining_secs, (4 * 60 + 25) * 60);
+    }
+
+    #[test]
+    fn post_sleep_past_tomorrow_does_not_trigger_countdown() {
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let d4 = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        let status = next_prayer_status(
+            &sample_day(d1),
+            &sample_day(d2),
+            NaiveDateTime::new(d4, NaiveTime::from_hms_opt(10, 0, 0).unwrap()),
+            15,
+        );
+        assert_eq!(status.remaining_secs, 0);
+        assert!(!status.in_countdown);
     }
 }

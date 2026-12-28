@@ -1,9 +1,9 @@
 use super::{DailyPrayerSchedule, PrayerName};
+use crate::services::{atomic_write_file, http_agent, percent_encode_uri};
 use chrono::{NaiveDate, NaiveTime};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CityOption {
@@ -46,10 +46,19 @@ struct CachedMonth {
     days: Vec<DailyPrayerSchedule>,
 }
 
-pub fn monthly_cache_path(cache_root: &Path, city_id: &str, year: i32, month: u32) -> PathBuf {
-    cache_root
-        .join("prayer")
-        .join(format!("{city_id}-{year}-{month:02}.json"))
+pub(crate) fn is_valid_city_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 16 && id.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn monthly_cache_path(cache_root: &Path, city_id: &str, year: i32, month: u32) -> Option<PathBuf> {
+    if !is_valid_city_id(city_id) {
+        return None;
+    }
+    Some(
+        cache_root
+            .join("prayer")
+            .join(format!("{city_id}-{year}-{month:02}.json")),
+    )
 }
 
 pub fn read_monthly_cache(
@@ -58,7 +67,8 @@ pub fn read_monthly_cache(
     year: i32,
     month: u32,
 ) -> Option<Vec<DailyPrayerSchedule>> {
-    let raw = fs::read_to_string(monthly_cache_path(cache_root, city_id, year, month)).ok()?;
+    let path = monthly_cache_path(cache_root, city_id, year, month)?;
+    let raw = fs::read_to_string(path).ok()?;
     let cached: CachedMonth = serde_json::from_str(&raw).ok()?;
     if cached.city_id == city_id && cached.year == year && cached.month == month && !cached.days.is_empty() {
         Some(cached.days)
@@ -74,10 +84,9 @@ pub fn write_monthly_cache(
     month: u32,
     days: &[DailyPrayerSchedule],
 ) {
-    let path = monthly_cache_path(cache_root, city_id, year, month);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let Some(path) = monthly_cache_path(cache_root, city_id, year, month) else {
+        return;
+    };
     let payload = CachedMonth {
         city_id: city_id.to_string(),
         year,
@@ -85,7 +94,7 @@ pub fn write_monthly_cache(
         days: days.to_vec(),
     };
     if let Ok(json) = serde_json::to_string(&payload) {
-        let _ = fs::write(path, json);
+        let _ = atomic_write_file(&path, json.as_bytes());
     }
 }
 
@@ -129,11 +138,11 @@ pub fn fetch_monthly_schedule(
     year: i32,
     month: u32,
 ) -> Result<Vec<DailyPrayerSchedule>, String> {
+    if !is_valid_city_id(city_id) {
+        return Err("ID kota tidak valid".to_string());
+    }
     let url = format!("https://api.myquran.com/v2/sholat/jadwal/{city_id}/{year}/{month:02}");
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(8))
-        .user_agent("Lily-Land/0.1 (Windows Desktop Shell)")
-        .build();
+    let agent = http_agent(8);
     let resp = agent
         .get(&url)
         .call()
@@ -149,21 +158,9 @@ pub fn search_cities(query: &str) -> Result<Vec<CityOption>, String> {
     if q.len() < 2 {
         return Ok(Vec::new());
     }
-    let encoded: String = q
-        .bytes()
-        .flat_map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
-                vec![b as char]
-            }
-            b' ' => vec!['%', '2', '0'],
-            other => format!("%{other:02X}").chars().collect(),
-        })
-        .collect();
+    let encoded = percent_encode_uri(q);
     let url = format!("https://api.myquran.com/v2/sholat/kota/cari/{encoded}");
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
-        .user_agent("Lily-Land/0.1 (Windows Desktop Shell)")
-        .build();
+    let agent = http_agent(6);
     let resp = agent
         .get(&url)
         .call()
@@ -228,5 +225,15 @@ mod tests {
         assert_eq!(loaded, vec![day]);
         assert!(read_monthly_cache(&dir, "1301", 2027, 1).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_invalid_and_traversal_city_ids() {
+        let dir = std::env::temp_dir().join("lily-land-city-id-test");
+        assert!(monthly_cache_path(&dir, "../evil", 2026, 12).is_none());
+        assert!(monthly_cache_path(&dir, "1301/x", 2026, 12).is_none());
+        assert!(monthly_cache_path(&dir, "", 2026, 12).is_none());
+        assert!(fetch_monthly_schedule("../../evil", 2026, 12).is_err());
+        assert!(monthly_cache_path(&dir, "1301", 2026, 12).is_some());
     }
 }

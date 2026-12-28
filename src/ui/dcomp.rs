@@ -11,7 +11,7 @@ use windows::UI::Composition::{
     CompositionBrush, CompositionEffectSourceParameter, CompositionRoundedRectangleGeometry,
     Compositor, ContainerVisual, SpriteVisual,
 };
-use windows::Win32::Foundation::{BOOL, E_INVALIDARG, HWND};
+use windows::Win32::Foundation::{BOOL, D2DERR_RECREATE_TARGET, E_FAIL, E_INVALIDARG, HWND};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_COLOR_F, D2D1_PIXEL_FORMAT,
     D2D_RECT_F,
@@ -229,8 +229,9 @@ impl BackdropLayer {
 // Keep COM/DXGI/WinRT interfaces alive for the lifetime of the visual tree.
 #[allow(dead_code)]
 pub struct DCompContext {
-    pub width: u32,
-    pub height: u32,
+    pub width_px: u32,
+    pub height_px: u32,
+    pub dpi: f32,
     pub d3d_device: ID3D11Device,
     pub d2d_factory: ID2D1Factory1,
     pub d2d_device: ID2D1Device,
@@ -246,8 +247,10 @@ pub struct DCompContext {
 }
 
 impl DCompContext {
-    pub fn new(hwnd: HWND, width: u32, height: u32) -> Result<Self> {
+    pub fn new(hwnd: HWND, width_px: u32, height_px: u32, dpi: f32) -> Result<Self> {
         ensure_dispatcher_queue()?;
+        let width = width_px.max(1);
+        let height = height_px.max(1);
         unsafe {
             let mut d3d_device: Option<ID3D11Device> = None;
             let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -275,7 +278,7 @@ impl DCompContext {
                     None,
                 )?;
             }
-            let d3d_device = d3d_device.unwrap();
+            let d3d_device = d3d_device.ok_or_else(|| Error::from(E_FAIL))?;
             let dxgi_device: IDXGIDevice = d3d_device.cast()?;
 
             let d2d_factory: ID2D1Factory1 =
@@ -343,8 +346,9 @@ impl DCompContext {
             children.InsertAtTop(&content_visual)?;
 
             let ctx = Self {
-                width,
-                height,
+                width_px: width,
+                height_px: height,
+                dpi: dpi.max(96.0),
                 d3d_device,
                 d2d_factory,
                 d2d_device,
@@ -388,12 +392,25 @@ impl DCompContext {
             self.hide_backdrop();
             return;
         }
+        let scale = self.dpi / 96.0;
+        let scaled = D2D_RECT_F {
+            left: pill_rect.left * scale,
+            top: pill_rect.top * scale,
+            right: pill_rect.right * scale,
+            bottom: pill_rect.bottom * scale,
+        };
         if let Some(p) = &self.pill_backdrop {
-            p.set_rect(pill_rect, radius, flush_top);
+            p.set_rect(scaled, radius * scale, flush_top);
         }
         if let Some(s) = &self.side_backdrop {
             if let Some((sr, srad)) = side_rect {
-                s.set_rect(sr, srad, false);
+                let sscaled = D2D_RECT_F {
+                    left: sr.left * scale,
+                    top: sr.top * scale,
+                    right: sr.right * scale,
+                    bottom: sr.bottom * scale,
+                };
+                s.set_rect(sscaled, srad * scale, false);
             } else {
                 s.hide();
             }
@@ -408,8 +425,8 @@ impl DCompContext {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
                     alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
-                dpiX: 96.0,
-                dpiY: 96.0,
+                dpiX: self.dpi,
+                dpiY: self.dpi,
                 bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                 colorContext: std::mem::ManuallyDrop::new(None),
             };
@@ -436,7 +453,11 @@ impl DCompContext {
         unsafe {
             let end_res = self.d2d_ctx.EndDraw(None, None);
             if let Err(err) = end_res {
-                if err.code() == DXGI_ERROR_DEVICE_REMOVED || err.code() == DXGI_ERROR_DEVICE_RESET {
+                let code = err.code();
+                if code == D2DERR_RECREATE_TARGET
+                    || code == DXGI_ERROR_DEVICE_REMOVED
+                    || code == DXGI_ERROR_DEVICE_RESET
+                {
                     return Ok(true);
                 }
                 return Err(err);

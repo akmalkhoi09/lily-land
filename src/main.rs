@@ -88,7 +88,11 @@ fn main() {
         app_tx.clone(),
     );
     let controls_svc = ControlsService::spawn(app_tx.clone());
-    let smtc_svc = SmtcService::spawn(cfg.media.ignored_apps.clone(), app_tx.clone());
+    let smtc_svc = SmtcService::spawn(
+        cfg.media.ignored_apps.clone(),
+        cfg.media.skip_short_or_untitled,
+        app_tx.clone(),
+    );
     let notif_svc =
         NotificationService::spawn(cfg.notifications.ignored_apps.clone(), app_tx.clone());
 

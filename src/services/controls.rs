@@ -77,10 +77,11 @@ pub fn friendly_call_app_name(exe_name: &str) -> String {
         "Brave".to_string()
     } else {
         let stem = exe_name.rsplit(['\\', '/']).next().unwrap_or(exe_name);
-        stem.strip_suffix(".exe")
-            .or_else(|| stem.strip_suffix(".EXE"))
-            .unwrap_or(stem)
-            .to_string()
+        if stem.len() >= 4 && stem[stem.len() - 4..].eq_ignore_ascii_case(".exe") {
+            stem[..stem.len() - 4].to_string()
+        } else {
+            stem.to_string()
+        }
     }
 }
 
@@ -102,66 +103,95 @@ impl ControlsService {
 
 #[cfg(windows)]
 fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
-    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows::Win32::Media::Audio::{IMMDeviceEnumerator, MMDeviceEnumerator};
+    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED};
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
 
-    let mut snap = read_full_snapshot();
+    let mut enumerator: Option<IMMDeviceEnumerator> =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+    let mut snap = read_full_snapshot(enumerator.as_ref());
     let _ = app_tx.send(AppEvent::ControlsUpdated(snap.clone()));
 
     loop {
         match rx.recv_timeout(Duration::from_millis(800)) {
-            Ok(cmd) => {
-                match cmd {
-                    ControlCommand::Refresh => {
-                        snap = read_full_snapshot();
+            Ok(first_cmd) => {
+                // Coalesce queued slider updates so rapid drags do not spawn dozens of PowerShell calls.
+                let mut want_refresh = false;
+                let mut pending_vol: Option<u8> = None;
+                let mut pending_bright: Option<u8> = None;
+                let mut other_cmds: Vec<ControlCommand> = Vec::new();
+                let mut cur = Some(first_cmd);
+                while let Some(cmd) = cur.take().or_else(|| rx.try_recv().ok()) {
+                    match cmd {
+                        ControlCommand::Refresh => want_refresh = true,
+                        ControlCommand::SetVolume(p) => pending_vol = Some(p.min(100)),
+                        ControlCommand::SetBrightness(p) => pending_bright = Some(p.min(100)),
+                        other => other_cmds.push(other),
                     }
-                    ControlCommand::SetVolume(pct) => {
-                        let p = pct.min(100);
-                        if set_system_volume(p) {
-                            snap.volume_pct = p;
-                            snap.muted = p == 0;
+                }
+
+                if enumerator.is_none() {
+                    enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+                }
+                if want_refresh {
+                    snap = read_full_snapshot(enumerator.as_ref());
+                }
+                if let Some(p) = pending_vol {
+                    if set_system_volume(p) {
+                        snap.volume_pct = p;
+                        snap.muted = p == 0;
+                    }
+                }
+                if let Some(p) = pending_bright {
+                    if set_system_brightness(p) {
+                        snap.brightness_pct = Some(p);
+                    }
+                }
+                for cmd in other_cmds {
+                    match cmd {
+                        ControlCommand::ToggleMute => {
+                            let next = !snap.muted;
+                            if set_system_mute(next) {
+                                snap.muted = next;
+                            }
                         }
-                    }
-                    ControlCommand::ToggleMute => {
-                        let next = !snap.muted;
-                        if set_system_mute(next) {
-                            snap.muted = next;
+                        ControlCommand::ToggleMicMute => {
+                            // Read live OS mute state before toggling so external app mutes never invert logic.
+                            let (_, cur_muted, _) = read_mic_status(enumerator.as_ref());
+                            let next = !cur_muted;
+                            if set_system_mic_mute(enumerator.as_ref(), next) {
+                                snap.mic_muted = next;
+                            }
                         }
-                    }
-                    ControlCommand::ToggleMicMute => {
-                        let next = !snap.mic_muted;
-                        if set_system_mic_mute(next) {
-                            snap.mic_muted = next;
+                        ControlCommand::ToggleDarkMode => {
+                            let next_dark = !snap.dark_mode;
+                            if set_windows_dark_mode(next_dark) {
+                                snap.dark_mode = next_dark;
+                            }
                         }
+                        ControlCommand::OpenWifi => open_uri("ms-settings:network-wifi"),
+                        ControlCommand::OpenBluetooth => open_uri("ms-settings:bluetooth"),
+                        ControlCommand::OpenNightLight => open_uri("ms-settings:nightlight"),
+                        ControlCommand::OpenPower => open_uri("ms-settings:powersleep"),
+                        ControlCommand::LockScreen => unsafe {
+                            let _ = windows::Win32::System::Shutdown::LockWorkStation();
+                        },
+                        ControlCommand::Refresh
+                        | ControlCommand::SetVolume(_)
+                        | ControlCommand::SetBrightness(_) => {}
                     }
-                    ControlCommand::SetBrightness(pct) => {
-                        let p = pct.min(100);
-                        if set_system_brightness(p) {
-                            snap.brightness_pct = Some(p);
-                        }
-                    }
-                    ControlCommand::ToggleDarkMode => {
-                        let next_dark = !snap.dark_mode;
-                        if set_windows_dark_mode(next_dark) {
-                            snap.dark_mode = next_dark;
-                        }
-                    }
-                    ControlCommand::OpenWifi => open_uri("ms-settings:network-wifi"),
-                    ControlCommand::OpenBluetooth => open_uri("ms-settings:bluetooth"),
-                    ControlCommand::OpenNightLight => open_uri("ms-settings:nightlight"),
-                    ControlCommand::OpenPower => open_uri("ms-settings:powersleep"),
-                    ControlCommand::LockScreen => unsafe {
-                        let _ = windows::Win32::System::Shutdown::LockWorkStation();
-                    },
                 }
                 if app_tx.send(AppEvent::ControlsUpdated(snap.clone())).is_err() {
                     break;
                 }
             }
             Err(RecvTimeoutError::Timeout) => {
-                let (mic_active, mic_muted, mic_app) = read_mic_status();
+                if enumerator.is_none() {
+                    enumerator = unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok() };
+                }
+                let (mic_active, mic_muted, mic_app) = read_mic_status(enumerator.as_ref());
                 if mic_active != snap.mic_active
                     || mic_muted != snap.mic_muted
                     || mic_app != snap.mic_app
@@ -180,10 +210,12 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
 }
 
 #[cfg(windows)]
-fn read_full_snapshot() -> ControlsSnapshot {
+fn read_full_snapshot(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+) -> ControlsSnapshot {
     let (vol, muted) = read_system_volume().unwrap_or((50, false));
     let (bat_pct, charging) = read_battery_status();
-    let (mic_active, mic_muted, mic_app) = read_mic_status();
+    let (mic_active, mic_muted, mic_app) = read_mic_status(enumerator);
     ControlsSnapshot {
         wifi_label: read_wifi_ssid(),
         dark_mode: read_windows_dark_mode(),
@@ -195,37 +227,6 @@ fn read_full_snapshot() -> ControlsSnapshot {
         mic_active,
         mic_muted,
         mic_app,
-    }
-}
-
-#[cfg(windows)]
-fn resolve_process_exe_name(pid: u32) -> Option<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::CloseHandle;
-    use windows::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-    if pid == 0 {
-        return None;
-    }
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-        let mut buf = [0u16; 260];
-        let mut size = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_WIN32,
-            PWSTR(buf.as_mut_ptr()),
-            &mut size,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok || size == 0 {
-            return None;
-        }
-        let full = String::from_utf16_lossy(&buf[..size as usize]);
-        Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
     }
 }
 
@@ -259,7 +260,7 @@ fn device_active_capture_app(device: &windows::Win32::Media::Audio::IMMDevice) -
             if pid == 0 {
                 continue;
             }
-            let app = resolve_process_exe_name(pid)
+            let app = crate::services::process_exe_basename(pid)
                 .map(|exe| friendly_call_app_name(&exe))
                 .unwrap_or_else(|| "Panggilan".to_string());
             return Some(app);
@@ -279,20 +280,17 @@ fn read_device_mute(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<
 }
 
 #[cfg(windows)]
-fn read_mic_status() -> (bool, bool, Option<String>) {
+fn read_mic_status(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+) -> (bool, bool, Option<String>) {
     use windows::Win32::Media::Audio::{
-        eCapture, eCommunications, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator,
-        DEVICE_STATE_ACTIVE,
+        eCapture, eCommunications, eConsole, DEVICE_STATE_ACTIVE,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
+    let Some(enumerator) = enumerator else {
+        return (false, false, None);
+    };
     unsafe {
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return (false, false, None);
-        };
-
         let mut active_app: Option<String> = None;
         let mut active_muted: Option<bool> = None;
 
@@ -330,21 +328,20 @@ fn read_mic_status() -> (bool, bool, Option<String>) {
 }
 
 #[cfg(windows)]
-fn set_system_mic_mute(muted: bool) -> bool {
+fn set_system_mic_mute(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    muted: bool,
+) -> bool {
     use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
     use windows::Win32::Media::Audio::{
-        eCapture, eCommunications, eConsole, IMMDeviceEnumerator, MMDeviceEnumerator,
-        DEVICE_STATE_ACTIVE,
+        eCapture, eCommunications, eConsole, DEVICE_STATE_ACTIVE,
     };
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+    use windows::Win32::System::Com::CLSCTX_ALL;
 
+    let Some(enumerator) = enumerator else {
+        return false;
+    };
     unsafe {
-        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-        else {
-            return false;
-        };
-
         let mut updated = false;
         for role in [eCommunications, eConsole] {
             if let Ok(dev) = enumerator.GetDefaultAudioEndpoint(eCapture, role) {
@@ -499,17 +496,19 @@ fn set_windows_dark_mode(dark: bool) -> bool {
         let r1 = RegSetValueExW(hkey, PCWSTR(apps.as_ptr()), 0, REG_DWORD, Some(&bytes));
         let _ = RegSetValueExW(hkey, PCWSTR(sys.as_ptr()), 0, REG_DWORD, Some(&bytes));
         let _ = RegCloseKey(hkey);
-        let msg: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
-        let mut _res = 0usize;
-        let _ = SendMessageTimeoutW(
-            HWND_BROADCAST,
-            WM_SETTINGCHANGE,
-            WPARAM(0),
-            LPARAM(msg.as_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            1000,
-            Some(&mut _res),
-        );
+        if r1.is_ok() {
+            let msg: Vec<u16> = "ImmersiveColorSet\0".encode_utf16().collect();
+            let mut _res = 0usize;
+            let _ = SendMessageTimeoutW(
+                HWND_BROADCAST,
+                WM_SETTINGCHANGE,
+                WPARAM(0),
+                LPARAM(msg.as_ptr() as isize),
+                SMTO_ABORTIFHUNG,
+                200,
+                Some(&mut _res),
+            );
+        }
         r1.is_ok()
     }
 }
@@ -532,31 +531,76 @@ fn hidden_cmd_output(program: &str, args: &[&str]) -> Option<String> {
 
 #[cfg(windows)]
 fn read_wifi_ssid() -> String {
-    let Some(out) = hidden_cmd_output("netsh", &["wlan", "show", "interfaces"]) else {
-        return "Wi-Fi".to_string();
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::NetworkManagement::WiFi::{
+        wlan_interface_state_connected, wlan_intf_opcode_current_connection, WlanCloseHandle,
+        WlanEnumInterfaces, WlanFreeMemory, WlanOpenHandle, WlanQueryInterface,
+        WLAN_CONNECTION_ATTRIBUTES, WLAN_INTERFACE_INFO_LIST,
     };
-    let mut connected = false;
-    let mut ssid: Option<String> = None;
-    for line in out.lines() {
-        let t = line.trim();
-        if let Some(rest) = t.strip_prefix("State") {
-            let v = rest.trim_start_matches([':', ' ']).to_ascii_lowercase();
-            if v.contains("connected") && !v.contains("disconnected") {
-                connected = true;
-            }
-        } else if t.starts_with("SSID") && !t.starts_with("BSSID") {
-            if let Some((_, val)) = t.split_once(':') {
-                let s = val.trim();
-                if !s.is_empty() {
-                    ssid = Some(s.to_string());
+
+    unsafe {
+        let mut neg_ver = 0u32;
+        let mut handle = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut neg_ver, &mut handle) != 0 {
+            return "Wi-Fi".to_string();
+        }
+        let mut list_ptr: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        let mut result = "Terputus".to_string();
+        if WlanEnumInterfaces(handle, None, &mut list_ptr) == 0 && !list_ptr.is_null() {
+            let count = (*list_ptr).dwNumberOfItems as usize;
+            let first_ptr = (*list_ptr).InterfaceInfo.as_ptr();
+            for i in 0..count {
+                let info = &*first_ptr.add(i);
+                if info.isState != wlan_interface_state_connected {
+                    continue;
+                }
+                let mut data_size = 0u32;
+                let mut data_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
+                if WlanQueryInterface(
+                    handle,
+                    &info.InterfaceGuid,
+                    wlan_intf_opcode_current_connection,
+                    None,
+                    &mut data_size,
+                    &mut data_ptr,
+                    None,
+                ) == 0
+                    && !data_ptr.is_null()
+                    && data_size as usize >= std::mem::size_of::<WLAN_CONNECTION_ATTRIBUTES>()
+                {
+                    let attrs = &*(data_ptr as *const WLAN_CONNECTION_ATTRIBUTES);
+                    let ssid_info = &attrs.wlanAssociationAttributes.dot11Ssid;
+                    let len = (ssid_info.uSSIDLength as usize).min(ssid_info.ucSSID.len());
+                    let ssid = String::from_utf8_lossy(&ssid_info.ucSSID[..len])
+                        .trim()
+                        .to_string();
+                    if !ssid.is_empty() {
+                        result = ssid;
+                    } else {
+                        let plen = attrs
+                            .strProfileName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(attrs.strProfileName.len());
+                        let profile = String::from_utf16_lossy(&attrs.strProfileName[..plen])
+                            .trim()
+                            .to_string();
+                        result = if profile.is_empty() {
+                            "Terhubung".to_string()
+                        } else {
+                            profile
+                        };
+                    }
+                    WlanFreeMemory(data_ptr);
+                    break;
+                } else if !data_ptr.is_null() {
+                    WlanFreeMemory(data_ptr);
                 }
             }
+            WlanFreeMemory(list_ptr as *const _);
         }
-    }
-    if connected {
-        ssid.unwrap_or_else(|| "Terhubung".to_string())
-    } else {
-        "Terputus".to_string()
+        let _ = WlanCloseHandle(handle, None);
+        result
     }
 }
 
@@ -577,7 +621,7 @@ fn read_system_brightness() -> Option<u8> {
 #[cfg(windows)]
 fn set_system_brightness(pct: u8) -> bool {
     let script = format!(
-        "(Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={}}}",
+        "$m = Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $m) {{ exit 1 }}; $m | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{{Timeout=1;Brightness={}}}",
         pct.min(100)
     );
     hidden_cmd_output(
@@ -622,6 +666,7 @@ mod tests {
         assert_eq!(friendly_call_app_name("ms-teams.exe"), "Teams");
         assert_eq!(friendly_call_app_name("chrome.exe"), "Chrome");
         assert_eq!(friendly_call_app_name("obs64.exe"), "OBS");
-        assert_eq!(friendly_call_app_name("MyCallApp.exe"), "MyCallApp");
+        assert_eq!(friendly_call_app_name("MyCallApp.Exe"), "MyCallApp");
+        assert_eq!(friendly_call_app_name(""), "");
     }
 }

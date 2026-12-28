@@ -100,10 +100,14 @@ impl FocusTimerState {
     pub fn set_preset(&mut self, minutes: u32) {
         let mins = minutes.clamp(1, 180);
         self.preset_minutes = mins;
-        if matches!(self.phase, FocusPhase::Idle | FocusPhase::Finished) {
+        if matches!(
+            self.phase,
+            FocusPhase::Idle | FocusPhase::Paused | FocusPhase::Finished
+        ) {
             self.total_secs = mins as u64 * 60;
             self.remaining_secs = self.total_secs;
-            if self.phase == FocusPhase::Finished {
+            self.last_tick = None;
+            if self.phase != FocusPhase::Idle {
                 self.phase = FocusPhase::Idle;
                 self.finished_at = None;
                 self.alert_dismissed = false;
@@ -168,10 +172,6 @@ pub struct PillGeometry {
 }
 
 impl PillGeometry {
-    pub fn for_mode(mode: IslandMode) -> Self {
-        Self::for_mode_and_config(mode, false)
-    }
-
     pub fn for_mode_and_config(mode: IslandMode, show_date_in_standby: bool) -> Self {
         match mode {
             IslandMode::Slim => Self {
@@ -250,21 +250,17 @@ pub struct ActiveToast {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum PrayerLoadState {
     Loading,
     Ready {
         today: DailyPrayerSchedule,
         tomorrow: DailyPrayerSchedule,
         source: PrayerSource,
-        warning: Option<String>,
     },
-    Error(String),
 }
 
 pub struct IslandState {
     pub config: AppConfig,
-    pub config_warning: Option<String>,
     pub visible: bool,
     pub fullscreen: bool,
     pub slim_context: bool,
@@ -305,9 +301,12 @@ pub struct IslandState {
 }
 
 impl IslandState {
-    pub fn new(config: AppConfig, config_warning: Option<String>) -> Self {
+    pub fn new(config: AppConfig) -> Self {
         let now_local = Local::now();
-        let geom = PillGeometry::for_mode(IslandMode::Standby);
+        let geom = PillGeometry::for_mode_and_config(
+            IslandMode::Standby,
+            config.island.show_date_in_standby,
+        );
         let mut tab_anim = Spring::new(1.0);
         tab_anim.stiffness = 460.0;
         tab_anim.damping = 34.0;
@@ -315,7 +314,6 @@ impl IslandState {
         let initial_focus_mins = config.island.focus_minutes;
         Self {
             config,
-            config_warning,
             visible: initial_visible,
             fullscreen: false,
             slim_context: false,
@@ -654,8 +652,10 @@ impl IslandState {
     }
 
     pub fn toggle_expand(&mut self) {
-        self.expanded = !self.expanded;
         if self.expanded {
+            self.collapse();
+        } else {
+            self.expanded = true;
             self.expanded_at = Instant::now();
             self.focused_control_index = Some(0);
             if self.is_media_playing() {
@@ -664,9 +664,6 @@ impl IslandState {
                 self.ensure_valid_active_tab();
             }
             self.tab_anim.snap(1.0);
-        } else {
-            self.hover_active = false;
-            self.focused_control_index = None;
         }
     }
 }
@@ -678,7 +675,7 @@ mod tests {
     use chrono::NaiveDate;
 
     fn make_state() -> IslandState {
-        let mut s = IslandState::new(AppConfig::default(), None);
+        let mut s = IslandState::new(AppConfig::default());
         let d1 = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
         let d2 = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
         let today = calculate_kemenag_schedule(d1, -6.2088, 106.8456, 7);
@@ -687,7 +684,6 @@ mod tests {
             today,
             tomorrow,
             source: PrayerSource::OfflineKemenagFallback,
-            warning: None,
         };
         s
     }
@@ -892,7 +888,7 @@ mod tests {
     fn disabled_island_is_never_visible_even_with_alerts_or_expand() {
         let mut cfg = AppConfig::default();
         cfg.island.enabled = false;
-        let mut state = IslandState::new(cfg, None);
+        let mut state = IslandState::new(cfg);
         let t0 = Instant::now();
         assert!(!state.visible);
         assert!(!state.is_visible(t0));
@@ -950,5 +946,31 @@ mod tests {
             state.target_mode(now_dt, t0 + Duration::from_secs(15 * 60)),
             IslandMode::Standby
         );
+    }
+
+    #[test]
+    fn toggle_expand_collapse_clears_task_input_and_sets_cooldown() {
+        let mut state = make_state();
+        state.toggle_expand();
+        state.task_input_active = true;
+        let before = Instant::now();
+        state.toggle_expand();
+        assert!(!state.expanded);
+        assert!(!state.task_input_active);
+        assert!(state.collapsed_at >= before);
+    }
+
+    #[test]
+    fn focus_set_preset_while_paused_resets_duration() {
+        let mut f = FocusTimerState::new(25);
+        let t0 = Instant::now();
+        f.start_or_pause(t0);
+        f.tick(t0 + Duration::from_secs(10));
+        f.start_or_pause(t0 + Duration::from_secs(10));
+        assert_eq!(f.phase, FocusPhase::Paused);
+        f.set_preset(45);
+        assert_eq!(f.phase, FocusPhase::Idle);
+        assert_eq!(f.remaining_secs, 45 * 60);
+        assert_eq!(f.total_secs, 45 * 60);
     }
 }

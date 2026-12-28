@@ -1,3 +1,5 @@
+use super::renderer::{color, inset};
+use super::wide;
 use crate::config::{config_path, sync_windows_autostart, AppConfig, IslandStyle};
 use crate::events::{AppEvent, MediaSnapshot, PlaybackStatus};
 use crate::services::notifications::NotificationAccessState;
@@ -12,7 +14,7 @@ use std::thread;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
@@ -34,7 +36,7 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT,
@@ -43,11 +45,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics,
-    LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN,
-    SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CAPTION,
-    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HTCLIENT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO,
+    SM_CXSCREEN, SM_CYSCREEN, SWP_NOZORDER, SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 // Clearday palette from DESIGN.md (WCAG 2.x checked by unit test at bottom of file).
@@ -59,7 +62,6 @@ pub const DASH_CONTROL_BORDER: u32 = 0x7C8799;
 pub const DASH_INK: u32 = 0x0B1220;
 pub const DASH_INK_ON_DARK: u32 = 0xFFFFFF;
 pub const DASH_INK_SECONDARY: u32 = 0x5A6475;
-pub const DASH_INK_MUTED: u32 = 0x5A6475;
 pub const DASH_PRIMARY: u32 = 0x1257E3;
 pub const DASH_TINT: u32 = 0xDCEBFD;
 pub const DASH_SUCCESS: u32 = 0x176B39;
@@ -67,11 +69,9 @@ pub const DASH_PILL_EMERALD: u32 = 0x34D399;
 pub const DASH_WARN_BG: u32 = 0xFEF3C7;
 pub const DASH_WARN_TEXT: u32 = 0x92400E;
 pub const DASH_ERROR_TEXT: u32 = 0xC5221F;
-pub const DASH_HOVER_TINT: u32 = 0xDCEBFD;
 
 const SIDEBAR_W: f32 = 224.0;
 const WM_DASH_CITY_RESULTS: u32 = WM_APP + 61;
-const WM_DASH_CITY_GEOCODE: u32 = WM_APP + 62;
 const MAX_INPUT_CHARS: usize = 120;
 const CF_UNICODETEXT: u32 = 13;
 
@@ -242,19 +242,6 @@ thread_local! {
     static DASH_CLASS_READY: RefCell<bool> = const { RefCell::new(false) };
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn color(hex: u32, alpha: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: ((hex >> 16) & 0xFF) as f32 / 255.0,
-        g: ((hex >> 8) & 0xFF) as f32 / 255.0,
-        b: (hex & 0xFF) as f32 / 255.0,
-        a: alpha,
-    }
-}
-
 fn pt_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
     x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
 }
@@ -290,13 +277,16 @@ fn find_packaging_dir() -> std::path::PathBuf {
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| std::path::PathBuf::from("."));
-    let rel = base.join("..\\..\\packaging");
-    if rel.exists() {
-        return rel;
+    let beside_exe = base.join("packaging");
+    if beside_exe.exists() {
+        return beside_exe;
     }
-    let cwd = std::path::PathBuf::from("packaging");
-    if cwd.exists() {
-        return cwd;
+    #[cfg(debug_assertions)]
+    {
+        let rel = base.join("..\\..\\packaging");
+        if rel.exists() {
+            return rel;
+        }
     }
     base
 }
@@ -309,12 +299,16 @@ fn read_clipboard_text(hwnd: HWND) -> Option<String> {
         let result = (|| {
             let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
             let hglobal = HGLOBAL(handle.0);
+            let max_units = (GlobalSize(hglobal) / 2).min(MAX_INPUT_CHARS * 2);
+            if max_units == 0 {
+                return None;
+            }
             let ptr = GlobalLock(hglobal) as *const u16;
             if ptr.is_null() {
                 return None;
             }
             let mut len = 0usize;
-            while *ptr.add(len) != 0 && len < MAX_INPUT_CHARS * 2 {
+            while len < max_units && *ptr.add(len) != 0 {
                 len += 1;
             }
             let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
@@ -388,8 +382,10 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
 
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
-    let w = 940;
-    let h = 830;
+    let sys_dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForSystem() };
+    let init_scale = if sys_dpi == 0 { 1.0 } else { sys_dpi as f32 / 96.0 };
+    let w = ((940.0 * init_scale).round() as i32).min((sw - 40).max(640));
+    let h = ((830.0 * init_scale).round() as i32).min((sh - 40).max(480));
     let x = ((sw - w) / 2).max(20);
     let y = ((sh - h) / 2).max(20);
     let title = wide("Lily-Land");
@@ -440,17 +436,29 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         );
     }
 
-    let d2d_factory: ID2D1Factory =
-        unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).expect("d2d factory") };
-    let dwrite_factory: IDWriteFactory =
-        unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).expect("dwrite factory") };
+    let Ok(d2d_factory): Result<ID2D1Factory, _> =
+        (unsafe { D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None) })
+    else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    };
+    let Ok(dwrite_factory): Result<IDWriteFactory, _> =
+        (unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) })
+    else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    };
 
     let make_fmt = |size: f32,
                     weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
                     align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
                     v_align: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
                     wrap: bool|
-     -> IDWriteTextFormat {
+     -> Option<IDWriteTextFormat> {
         let fam = wide("Segoe UI Variable");
         let loc = wide("id-ID");
         unsafe {
@@ -464,7 +472,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
                     size,
                     PCWSTR(loc.as_ptr()),
                 )
-                .expect("text format");
+                .ok()?;
             let _ = f.SetTextAlignment(align);
             let _ = f.SetParagraphAlignment(v_align);
             let _ = f.SetWordWrapping(if wrap {
@@ -473,7 +481,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
                 DWRITE_WORD_WRAPPING_NO_WRAP
             });
             let _ = f.SetReadingDirection(DWRITE_READING_DIRECTION_LEFT_TO_RIGHT);
-            f
+            Some(f)
         }
     };
 
@@ -485,18 +493,38 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
     let width_dip = (rc.right - rc.left).max(1) as f32 / scale;
     let height_dip = (rc.bottom - rc.top).max(1) as f32 / scale;
 
-    let fmt_title = make_fmt(24.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_brand = make_fmt(15.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_nav = make_fmt(13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_nav_active = make_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_row_title = make_fmt(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_row_sub = make_fmt(11.8, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_row_sub_wrap = make_fmt(12.2, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true);
-    let fmt_meta = make_fmt(11.5, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_meta_right = make_fmt(12.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_btn_center = make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_btn_dark = make_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
-    let fmt_small_center = make_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
+    let (
+        Some(fmt_title),
+        Some(fmt_brand),
+        Some(fmt_nav),
+        Some(fmt_nav_active),
+        Some(fmt_row_title),
+        Some(fmt_row_sub),
+        Some(fmt_row_sub_wrap),
+        Some(fmt_meta),
+        Some(fmt_meta_right),
+        Some(fmt_btn_center),
+        Some(fmt_btn_dark),
+        Some(fmt_small_center),
+    ) = (
+        make_fmt(24.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(15.5, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(13.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(13.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(11.8, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(12.2, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, true),
+        make_fmt(11.5, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(12.0, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+        make_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false),
+    ) else {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
+    };
 
     let media_ignore_text = snapshot.config.media.ignored_apps.join(", ");
     let notif_ignore_text = snapshot.config.notifications.ignored_apps.join(", ");
@@ -725,13 +753,18 @@ impl DashboardState {
             }
             DashAction::ToggleAutoStart => {
                 let next = !self.snapshot.config.general.auto_start;
-                self.snapshot.config.general.auto_start = next;
-                if let Ok(exe) = std::env::current_exe() {
-                    if let Err(err) = sync_windows_autostart(next, &exe) {
-                        self.status_note = Some((err, true));
+                let exe = match std::env::current_exe() {
+                    Ok(p) => p,
+                    Err(err) => {
+                        self.status_note = Some((format!("Gagal membaca lokasi executable: {err}"), true));
                         return;
                     }
+                };
+                if let Err(err) = sync_windows_autostart(next, &exe) {
+                    self.status_note = Some((err, true));
+                    return;
                 }
+                self.snapshot.config.general.auto_start = next;
                 self.persist_config(None);
             }
             DashAction::SetHoverDelay(ms) => {
@@ -777,12 +810,16 @@ impl DashboardState {
                     let res = myquran::search_cities(&query);
                     let ptr = Box::into_raw(Box::new(res)) as isize;
                     unsafe {
-                        let _ = PostMessageW(
+                        if PostMessageW(
                             HWND(hwnd_raw as *mut _),
                             WM_DASH_CITY_RESULTS,
                             WPARAM(0),
                             LPARAM(ptr),
-                        );
+                        )
+                        .is_err()
+                        {
+                            drop(Box::from_raw(ptr as *mut Result<Vec<CityOption>, String>));
+                        }
                     }
                 });
             }
@@ -799,18 +836,22 @@ impl DashboardState {
                         self.city_query.clear();
                         self.active_input = None;
                         self.persist_config(Some(&format!("Kota diubah ke {}. Memuat jadwal & cuaca...", city_name)));
-                        let hwnd_raw = self.hwnd.0 as isize;
+                        let tx = self.app_tx.clone();
                         thread::spawn(move || {
                             if let Some((lat, lon)) = weather::geocode_id_city(&city_name) {
-                                let ptr = Box::into_raw(Box::new((city_id, lat, lon))) as isize;
-                                unsafe {
-                                    let _ = PostMessageW(
-                                        HWND(hwnd_raw as *mut _),
-                                        WM_DASH_CITY_GEOCODE,
-                                        WPARAM(0),
-                                        LPARAM(ptr),
-                                    );
-                                }
+                                let tz_hours = if lon < 115.0 {
+                                    7
+                                } else if lon < 128.0 {
+                                    8
+                                } else {
+                                    9
+                                };
+                                let _ = tx.send(AppEvent::CityGeocoded {
+                                    city_id,
+                                    lat,
+                                    lon,
+                                    tz_hours,
+                                });
                             }
                         });
                     }
@@ -1029,7 +1070,7 @@ impl DashboardState {
         );
 
         self.draw_text(rt, "Lily-Land", &self.fmt_brand, D2D_RECT_F { left: 64.0, top: 22.0, right: SIDEBAR_W - 12.0, bottom: 42.0 }, brush, DASH_INK);
-        self.draw_text(rt, "v0.1.0", &self.fmt_meta, D2D_RECT_F { left: 64.0, top: 40.0, right: SIDEBAR_W - 12.0, bottom: 56.0 }, brush, DASH_INK_MUTED);
+        self.draw_text(rt, "v0.1.0", &self.fmt_meta, D2D_RECT_F { left: 64.0, top: 40.0, right: SIDEBAR_W - 12.0, bottom: 56.0 }, brush, DASH_INK_SECONDARY);
 
         let mut y = 78.0;
         for page in DashPage::ALL {
@@ -1044,7 +1085,7 @@ impl DashboardState {
                 brush.SetColor(&color(DASH_BORDER, 1.0));
                 rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 12.0, radiusY: 12.0 }, brush, 1.0, None);
             } else if hovered {
-                brush.SetColor(&color(DASH_HOVER_TINT, 1.0));
+                brush.SetColor(&color(DASH_TINT, 1.0));
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 12.0, radiusY: 12.0 }, brush);
             }
 
@@ -1280,16 +1321,12 @@ impl DashboardState {
         );
         match &self.snapshot.prayer {
             PrayerLoadState::Loading => {
-                self.draw_text(rt, "Memuat...", &self.fmt_meta_right, D2D_RECT_F { left: x + w - 120.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK_MUTED);
+                self.draw_text(rt, "Memuat...", &self.fmt_meta_right, D2D_RECT_F { left: x + w - 120.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK_SECONDARY);
                 self.draw_text(rt, "Sedang mengambil jadwal sholat bulanan...", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 60.0, right: x + w - 16.0, bottom: y + 84.0 }, brush, DASH_INK_SECONDARY);
             }
-            PrayerLoadState::Error(err) => {
-                self.draw_text(rt, "Gagal", &self.fmt_meta_right, D2D_RECT_F { left: x + w - 120.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_ERROR_TEXT);
-                self.draw_text(rt, err, &self.fmt_row_sub_wrap, D2D_RECT_F { left: x + 16.0, top: y + 60.0, right: x + w - 16.0, bottom: y + 120.0 }, brush, DASH_ERROR_TEXT);
-            }
-            PrayerLoadState::Ready { today, tomorrow, source, .. } => {
+            PrayerLoadState::Ready { today, tomorrow, source } => {
                 let status = next_prayer_status(today, tomorrow, now_dt, self.snapshot.config.prayer.countdown_minutes);
-                self.draw_text(rt, source.label(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 130.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK_MUTED);
+                self.draw_text(rt, source.label(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 130.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK_SECONDARY);
                 let mut ry = y + 38.0;
                 for (name, time) in today.times {
                     let is_next = status.next_name == name;
@@ -1355,7 +1392,7 @@ impl DashboardState {
         let ry_base = y + 80.0;
         match self.city_search.clone() {
             CitySearchState::Idle => {
-                self.draw_text(rt, "Kota Populer (1 klik)", &self.fmt_meta, D2D_RECT_F { left: x + 16.0, top: ry_base, right: x + w - 16.0, bottom: ry_base + 18.0 }, brush, DASH_INK_MUTED);
+                self.draw_text(rt, "Kota Populer (1 klik)", &self.fmt_meta, D2D_RECT_F { left: x + 16.0, top: ry_base, right: x + w - 16.0, bottom: ry_base + 18.0 }, brush, DASH_INK_SECONDARY);
                 let chip_gap = 8.0;
                 let cols = 4usize;
                 let chip_w = (w - 32.0 - chip_gap * (cols as f32 - 1.0)) / cols as f32;
@@ -1557,7 +1594,7 @@ impl DashboardState {
 
         let text_rect = inset(rect, 10.0, 0.0);
         if value.is_empty() && !focused {
-            self.draw_text(rt, placeholder, &self.fmt_row_sub, text_rect, brush, DASH_INK_MUTED);
+            self.draw_text(rt, placeholder, &self.fmt_row_sub, text_rect, brush, DASH_INK_SECONDARY);
         } else {
             let shown = if focused { format!("{value}|") } else { value.to_string() };
             self.draw_text(rt, &shown, &self.fmt_row_sub, text_rect, brush, DASH_INK);
@@ -1716,8 +1753,13 @@ unsafe fn draw_nav_icon(rt: &ID2D1RenderTarget, page: DashPage, x: f32, cy: f32,
     }
 }
 
-fn inset(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
-    D2D_RECT_F { left: r.left + dx, top: r.top + dy, right: r.right - dx, bottom: r.bottom - dy }
+fn hit_test(hits: &[HitItem], lx: f32, ly: f32) -> Option<usize> {
+    hits.iter().enumerate().rev().find_map(|(i, h)| {
+        if !h.is_sidebar && lx <= SIDEBAR_W {
+            return None;
+        }
+        pt_in_rect(lx, ly, h.rect).then_some(i)
+    })
 }
 
 unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -1752,7 +1794,38 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             });
             return LRESULT(0);
         }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as f32;
+            let suggested = lparam.0 as *const RECT;
+            DASH_STATE.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(s) = b.as_mut() {
+                        if new_dpi >= 48.0 {
+                            s.scale = new_dpi / 96.0;
+                            s.rt = None;
+                        }
+                        if !suggested.is_null() {
+                            let r = &*suggested;
+                            let _ = SetWindowPos(
+                                hwnd,
+                                HWND::default(),
+                                r.left,
+                                r.top,
+                                r.right - r.left,
+                                r.bottom - r.top,
+                                SWP_NOZORDER,
+                            );
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_SETCURSOR => {
+            // Preserve native resize cursors on window borders and titlebar.
+            if (lparam.0 & 0xFFFF) as u32 != HTCLIENT {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = ScreenToClient(hwnd, &mut pt);
@@ -1761,12 +1834,7 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 let Some(s) = b.as_ref() else { return None };
                 let lx = pt.x as f32 / s.scale;
                 let ly = pt.y as f32 / s.scale;
-                s.hits.iter().rev().find(|h| {
-                    if !h.is_sidebar && lx <= SIDEBAR_W {
-                        return false;
-                    }
-                    pt_in_rect(lx, ly, h.rect)
-                }).map(|h| h.is_text)
+                hit_test(&s.hits, lx, ly).map(|i| s.hits[i].is_text)
             });
             let cur_id = match hit_kind {
                 Some(true) => IDC_IBEAM,
@@ -1796,7 +1864,7 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         }
                         let lx = px / s.scale;
                         let ly = py / s.scale;
-                        let next_hover = s.hits.iter().position(|h| pt_in_rect(lx, ly, h.rect));
+                        let next_hover = hit_test(&s.hits, lx, ly).filter(|&i| s.hits[i].is_sidebar);
                         if next_hover != s.hovered_idx {
                             s.hovered_idx = next_hover;
                             s.paint();
@@ -1827,7 +1895,7 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                     if let Some(s) = b.as_mut() {
                         let lx = px / s.scale;
                         let ly = py / s.scale;
-                        let act = s.hits.iter().rev().find(|h| pt_in_rect(lx, ly, h.rect)).map(|h| h.action.clone());
+                        let act = hit_test(&s.hits, lx, ly).map(|i| s.hits[i].action.clone());
                         s.focused_idx = None;
                         match act {
                             Some(a) => {
@@ -1960,25 +2028,6 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
             }
             return LRESULT(0);
         }
-        WM_DASH_CITY_GEOCODE => {
-            let ptr = lparam.0 as *mut (String, f64, f64);
-            if !ptr.is_null() {
-                let (city_id, lat, lon) = *Box::from_raw(ptr);
-                DASH_STATE.with(|c| {
-                    if let Ok(mut b) = c.try_borrow_mut() {
-                        if let Some(s) = b.as_mut() {
-                            if s.snapshot.config.prayer.city_id == city_id {
-                                s.snapshot.config.prayer.latitude = lat;
-                                s.snapshot.config.prayer.longitude = lon;
-                                s.persist_config(None);
-                                s.paint();
-                            }
-                        }
-                    }
-                });
-            }
-            return LRESULT(0);
-        }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             return LRESULT(0);
@@ -2024,8 +2073,8 @@ mod tests {
         assert!(ratio(DASH_INK_SECONDARY, DASH_BG) >= 4.5);
         assert!(ratio(DASH_INK_SECONDARY, DASH_SIDEBAR) >= 4.5);
         assert!(ratio(DASH_INK_SECONDARY, DASH_CARD) >= 4.5);
-        assert!(ratio(DASH_INK_MUTED, DASH_SIDEBAR) >= 4.5);
-        assert!(ratio(DASH_INK_MUTED, DASH_CARD) >= 4.5);
+        assert!(ratio(DASH_INK_SECONDARY, DASH_SIDEBAR) >= 4.5);
+        assert!(ratio(DASH_INK_SECONDARY, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_PRIMARY, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_PRIMARY, DASH_TINT) >= 4.5);
         assert!(ratio(DASH_INK_ON_DARK, DASH_PRIMARY) >= 4.5);

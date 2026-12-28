@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CalendarTask {
     pub id: u64,
-    pub date: String,
+    pub date: NaiveDate,
     pub text: String,
     pub done: bool,
 }
@@ -14,6 +14,8 @@ pub struct CalendarTask {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskStore {
     pub tasks: Vec<CalendarTask>,
+    #[serde(skip)]
+    load_failed: bool,
 }
 
 pub fn tasks_path() -> PathBuf {
@@ -22,33 +24,45 @@ pub fn tasks_path() -> PathBuf {
 
 impl TaskStore {
     pub fn load(path: &Path) -> Self {
-        let Ok(raw) = fs::read_to_string(path) else {
-            return Self::default();
+        let raw = match fs::read_to_string(path) {
+            Ok(s) => s,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Self::default(),
+            Err(_) => {
+                return Self {
+                    tasks: Vec::new(),
+                    load_failed: true,
+                };
+            }
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        match serde_json::from_str::<Self>(&raw) {
+            Ok(store) => store,
+            Err(_) => {
+                let bak = path.with_extension("json.corrupt.bak");
+                let _ = fs::copy(path, bak);
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Gagal membuat folder tugas: {e}"))?;
+        if self.load_failed {
+            return Err(
+                "tasks.json tidak bisa dibaca sebelumnya; simpan dibatalkan agar data tidak hilang."
+                    .to_string(),
+            );
         }
         let body = serde_json::to_string_pretty(self)
             .map_err(|e| format!("Gagal memformat tasks.json: {e}"))?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, body).map_err(|e| format!("Gagal menulis tugas sementara: {e}"))?;
-        fs::rename(&tmp, path).map_err(|e| format!("Gagal memperbarui tasks.json: {e}"))?;
-        Ok(())
+        crate::services::atomic_write_file(path, body.as_bytes())
+            .map_err(|e| format!("Gagal menyimpan tasks.json: {e}"))
     }
 
     pub fn for_date(&self, date: NaiveDate) -> Vec<&CalendarTask> {
-        let key = date.format("%Y-%m-%d").to_string();
-        self.tasks.iter().filter(|t| t.date == key).collect()
+        self.tasks.iter().filter(|t| t.date == date).collect()
     }
 
     pub fn has_pending_tasks(&self, date: NaiveDate) -> bool {
-        let key = date.format("%Y-%m-%d").to_string();
-        self.tasks.iter().any(|t| t.date == key && !t.done)
+        self.tasks.iter().any(|t| t.date == date && !t.done)
     }
 
     pub fn add(&mut self, date: NaiveDate, text: &str) -> Option<u64> {
@@ -59,7 +73,7 @@ impl TaskStore {
         let id = self.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
         self.tasks.push(CalendarTask {
             id,
-            date: date.format("%Y-%m-%d").to_string(),
+            date,
             text: cleaned.to_string(),
             done: false,
         });
@@ -154,7 +168,10 @@ pub fn upcoming_id_holiday(today: NaiveDate) -> Option<(&'static str, NaiveDate,
 }
 
 pub fn build_month_grid(year: i32, month: u32, today: NaiveDate) -> Vec<CalendarCell> {
-    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(today);
+    let fallback_first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(fallback_first);
+    let target_y = first.year();
+    let target_m = first.month();
     let offset = first.weekday().num_days_from_monday() as i64;
     let start = first - Duration::days(offset);
     let mut cells = Vec::with_capacity(42);
@@ -163,7 +180,7 @@ pub fn build_month_grid(year: i32, month: u32, today: NaiveDate) -> Vec<Calendar
         cells.push(CalendarCell {
             date: d,
             day: d.day(),
-            in_month: d.month() == month && d.year() == year,
+            in_month: d.month() == target_m && d.year() == target_y,
             is_today: d == today,
             is_holiday: is_id_holiday(d) || d.weekday() == Weekday::Sun,
         });
@@ -328,6 +345,21 @@ mod tests {
         assert!(loaded.delete(id2));
         assert!(loaded.for_date(d2).is_empty());
         assert!(!loaded.delete(999));
+
+        // Corrupt JSON is backed up rather than silently lost.
+        fs::write(&path, "{broken").unwrap();
+        let recovered = TaskStore::load(&path);
+        assert!(recovered.tasks.is_empty());
+        assert!(path.with_extension("json.corrupt.bak").exists());
+
+        // Legacy string date JSON still deserializes identically into NaiveDate.
+        let legacy = r#"{"tasks":[{"id":1,"date":"2026-12-29","text":"Lama","done":false}]}"#;
+        let parsed: TaskStore = serde_json::from_str(legacy).expect("legacy JSON");
+        assert_eq!(parsed.tasks[0].date, d1);
+
+        // Invalid month falls back to first of today's month so in_month cells stay populated.
+        let grid = build_month_grid(2026, 99, d1);
+        assert!(grid.iter().any(|c| c.in_month));
 
         let _ = fs::remove_dir_all(&dir);
     }

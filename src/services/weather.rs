@@ -1,11 +1,12 @@
 use crate::events::AppEvent;
+use crate::services::{atomic_write_file, http_agent, now_unix, percent_encode_uri};
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const CACHE_TTL_SECS: u64 = 30 * 60;
 
@@ -139,18 +140,11 @@ fn cache_path(cache_root: &Path, lat: f64, lon: f64) -> PathBuf {
         .join(format!("{lat_k}_{lon_k}.json"))
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
-fn read_cache(cache_root: &Path, lat: f64, lon: f64, unix: u64) -> Option<WeatherSnapshot> {
+fn read_cache(cache_root: &Path, lat: f64, lon: f64, unix: u64) -> Option<(u64, WeatherSnapshot)> {
     let raw = fs::read_to_string(cache_path(cache_root, lat, lon)).ok()?;
     let cached: CachedWeather = serde_json::from_str(&raw).ok()?;
     if unix.saturating_sub(cached.fetched_at_unix) <= CACHE_TTL_SECS {
-        Some(cached.snapshot)
+        Some((cached.fetched_at_unix, cached.snapshot))
     } else {
         None
     }
@@ -158,15 +152,12 @@ fn read_cache(cache_root: &Path, lat: f64, lon: f64, unix: u64) -> Option<Weathe
 
 fn write_cache(cache_root: &Path, lat: f64, lon: f64, snap: &WeatherSnapshot, unix: u64) {
     let path = cache_path(cache_root, lat, lon);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let payload = CachedWeather {
         fetched_at_unix: unix,
         snapshot: snap.clone(),
     };
     if let Ok(json) = serde_json::to_string(&payload) {
-        let _ = fs::write(path, json);
+        let _ = atomic_write_file(&path, json.as_bytes());
     }
 }
 
@@ -198,18 +189,6 @@ fn parse_geocode_json(raw: &str) -> Option<(f64, f64)> {
     Some((first.latitude, first.longitude))
 }
 
-fn percent_encode_query(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
-            b' ' => out.push_str("%20"),
-            _ => out.push_str(&format!("%{b:02X}")),
-        }
-    }
-    out
-}
-
 pub fn geocode_id_city(city_name: &str) -> Option<(f64, f64)> {
     let cleaned = clean_city_query(city_name);
     if cleaned.len() < 2 {
@@ -217,24 +196,17 @@ pub fn geocode_id_city(city_name: &str) -> Option<(f64, f64)> {
     }
     let url = format!(
         "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&countryCode=ID",
-        percent_encode_query(&cleaned)
+        percent_encode_uri(&cleaned)
     );
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(5))
-        .user_agent("Lily-Land/0.1 (Windows Desktop Shell)")
-        .build();
+    let agent = http_agent(5);
     let body = agent.get(&url).call().ok()?.into_string().ok()?;
     parse_geocode_json(&body)
 }
 
-fn fetch_open_meteo(lat: f64, lon: f64) -> Result<WeatherSnapshot, String> {
+fn fetch_open_meteo(agent: &ureq::Agent, lat: f64, lon: f64) -> Result<WeatherSnapshot, String> {
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=3"
     );
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(7))
-        .user_agent("Lily-Land/0.1 (Windows Desktop Shell)")
-        .build();
     let resp = agent
         .get(&url)
         .call()
@@ -261,68 +233,80 @@ impl WeatherService {
         initial_lon: f64,
         app_tx: Sender<AppEvent>,
     ) -> Self {
-        let (tx, rx): (Sender<WeatherCmd>, Receiver<WeatherCmd>) = mpsc::channel();
+        let (tx, rx): (Sender<WeatherCmd>, mpsc::Receiver<WeatherCmd>) = mpsc::channel();
         thread::spawn(move || {
+            let agent = http_agent(7);
             let mut lat = initial_lat;
             let mut lon = initial_lon;
-            let mut last_fetch_unix: u64 = 0;
+            let mut has_good_snapshot = false;
+            let mut next_fetch_at = Instant::now();
+            let mut force = false;
 
             loop {
-                let mut force = false;
-                while let Ok(cmd) = rx.try_recv() {
-                    match cmd {
-                        WeatherCmd::UpdateLocation(nlat, nlon) => {
-                            if (nlat - lat).abs() > 0.01 || (nlon - lon).abs() > 0.01 {
-                                lat = nlat;
-                                lon = nlon;
-                                last_fetch_unix = 0;
-                                force = true;
-                            }
-                        }
-                        WeatherCmd::RefreshNow => {
-                            force = true;
-                        }
-                    }
-                }
-
-                let unix = now_unix();
-                if force || last_fetch_unix == 0 || unix.saturating_sub(last_fetch_unix) > CACHE_TTL_SECS {
-                    let state = if !force {
-                        if let Some(cached) = read_cache(&cache_root, lat, lon, unix) {
-                            last_fetch_unix = unix;
-                            WeatherState::Ready(cached)
-                        } else {
-                            match fetch_open_meteo(lat, lon) {
-                                Ok(snap) => {
-                                    write_cache(&cache_root, lat, lon, &snap, unix);
-                                    last_fetch_unix = unix;
-                                    WeatherState::Ready(snap)
-                                }
-                                Err(err) => {
-                                    last_fetch_unix = unix.saturating_sub(CACHE_TTL_SECS - 120);
-                                    WeatherState::Error(err)
-                                }
-                            }
-                        }
+                let now = Instant::now();
+                if force || now >= next_fetch_at {
+                    let unix = now_unix();
+                    let cached = if !force {
+                        read_cache(&cache_root, lat, lon, unix)
                     } else {
-                        match fetch_open_meteo(lat, lon) {
+                        None
+                    };
+                    let state_opt = if let Some((fetched_at_unix, snap)) = cached {
+                        let age = unix.saturating_sub(fetched_at_unix);
+                        let remain = CACHE_TTL_SECS.saturating_sub(age).max(60);
+                        next_fetch_at = Instant::now() + Duration::from_secs(remain);
+                        has_good_snapshot = true;
+                        Some(WeatherState::Ready(snap))
+                    } else {
+                        match fetch_open_meteo(&agent, lat, lon) {
                             Ok(snap) => {
                                 write_cache(&cache_root, lat, lon, &snap, unix);
-                                last_fetch_unix = unix;
-                                WeatherState::Ready(snap)
+                                next_fetch_at = Instant::now() + Duration::from_secs(CACHE_TTL_SECS);
+                                has_good_snapshot = true;
+                                Some(WeatherState::Ready(snap))
                             }
                             Err(err) => {
-                                last_fetch_unix = unix.saturating_sub(CACHE_TTL_SECS - 120);
-                                WeatherState::Error(err)
+                                next_fetch_at = Instant::now() + Duration::from_secs(120);
+                                if !has_good_snapshot {
+                                    Some(WeatherState::Error(err))
+                                } else {
+                                    None
+                                }
                             }
                         }
                     };
-                    if app_tx.send(AppEvent::WeatherUpdated(state)).is_err() {
-                        break;
+                    force = false;
+                    if let Some(state) = state_opt {
+                        if app_tx.send(AppEvent::WeatherUpdated(state)).is_err() {
+                            break;
+                        }
                     }
                 }
 
-                thread::sleep(Duration::from_secs(1));
+                let wait = next_fetch_at.saturating_duration_since(Instant::now());
+                match rx.recv_timeout(wait) {
+                    Ok(cmd) => {
+                        let mut pending = Some(cmd);
+                        while let Some(c) = pending.take().or_else(|| rx.try_recv().ok()) {
+                            match c {
+                                WeatherCmd::UpdateLocation(nlat, nlon) => {
+                                    if (nlat - lat).abs() > 0.01 || (nlon - lon).abs() > 0.01 {
+                                        lat = nlat;
+                                        lon = nlon;
+                                        has_good_snapshot = false;
+                                        next_fetch_at = Instant::now();
+                                        force = true;
+                                    }
+                                }
+                                WeatherCmd::RefreshNow => {
+                                    force = true;
+                                }
+                            }
+                        }
+                    }
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
         });
         Self { tx }
@@ -388,7 +372,7 @@ mod tests {
             forecast: Vec::new(),
         };
         write_cache(&dir, -6.2088, 106.8456, &snap, 10_000);
-        assert_eq!(read_cache(&dir, -6.2088, 106.8456, 10_500), Some(snap));
+        assert_eq!(read_cache(&dir, -6.2088, 106.8456, 10_500), Some((10_000, snap)));
         assert!(read_cache(&dir, -6.2088, 106.8456, 10_000 + CACHE_TTL_SECS + 1).is_none());
         let _ = fs::remove_dir_all(&dir);
     }

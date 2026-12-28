@@ -1,5 +1,6 @@
 use crate::config::is_app_ignored;
 use crate::events::{AlbumArt, AppEvent, MediaCommand, MediaSnapshot, PlaybackStatus};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -8,24 +9,34 @@ use std::time::{Duration, Instant};
 pub struct SmtcService {
     cmd_tx: Sender<MediaCommand>,
     ignored_apps: Arc<RwLock<Vec<String>>>,
+    skip_short_or_untitled: Arc<AtomicBool>,
 }
 
 impl SmtcService {
-    pub fn spawn(ignored_apps: Vec<String>, app_tx: Sender<AppEvent>) -> Self {
+    pub fn spawn(
+        ignored_apps: Vec<String>,
+        skip_short_or_untitled: bool,
+        app_tx: Sender<AppEvent>,
+    ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let ignored = Arc::new(RwLock::new(ignored_apps));
+        let skip = Arc::new(AtomicBool::new(skip_short_or_untitled));
         let ignored_worker = Arc::clone(&ignored);
-        thread::spawn(move || run_smtc_worker(ignored_worker, cmd_rx, app_tx));
+        let skip_worker = Arc::clone(&skip);
+        thread::spawn(move || run_smtc_worker(ignored_worker, skip_worker, cmd_rx, app_tx));
         Self {
             cmd_tx,
             ignored_apps: ignored,
+            skip_short_or_untitled: skip,
         }
     }
 
-    pub fn update_ignored_apps(&self, apps: Vec<String>) {
+    pub fn update_media_config(&self, apps: Vec<String>, skip_short_or_untitled: bool) {
         if let Ok(mut guard) = self.ignored_apps.write() {
             *guard = apps;
         }
+        self.skip_short_or_untitled
+            .store(skip_short_or_untitled, Ordering::Relaxed);
     }
 
     pub fn send(&self, cmd: MediaCommand) {
@@ -33,140 +44,199 @@ impl SmtcService {
     }
 }
 
+pub(crate) fn should_filter_media(
+    title: &str,
+    status: PlaybackStatus,
+    duration_ms: u64,
+    skip_short_or_untitled: bool,
+) -> bool {
+    let empty_title = title.trim().is_empty();
+    if empty_title && status == PlaybackStatus::Stopped {
+        return true;
+    }
+    if skip_short_or_untitled && (empty_title || (duration_ms > 0 && duration_ms < 15_000)) {
+        return true;
+    }
+    false
+}
+
 #[cfg(windows)]
 fn run_smtc_worker(
     ignored_apps: Arc<RwLock<Vec<String>>>,
+    skip_short_or_untitled: Arc<AtomicBool>,
     cmd_rx: Receiver<MediaCommand>,
     app_tx: Sender<AppEvent>,
 ) {
     use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession,
         GlobalSystemMediaTransportControlsSessionManager,
         GlobalSystemMediaTransportControlsSessionPlaybackStatus,
     };
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
     use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
 
-    let manager = match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .and_then(|op| op.get())
-    {
-        Ok(m) => m,
-        Err(_) => {
-            let _ = app_tx.send(AppEvent::MediaUpdated(None));
-            return;
+    // Retry SMTC init with backoff in case app starts before the media broker is ready.
+    let mut backoff_secs = 1u64;
+    let manager = loop {
+        match GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .and_then(|op| op.get())
+        {
+            Ok(m) => break m,
+            Err(_) => {
+                let _ = app_tx.send(AppEvent::MediaUpdated(None));
+                match cmd_rx.recv_timeout(Duration::from_secs(backoff_secs)) {
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                    _ => backoff_secs = (backoff_secs * 2).min(5),
+                }
+            }
         }
+    };
+
+    let wic_factory: Option<IWICImagingFactory> =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok() };
+
+    let pick_session = || -> Option<GlobalSystemMediaTransportControlsSession> {
+        let is_ignored_id = |id: &str| {
+            ignored_apps
+                .read()
+                .map(|list| is_app_ignored(&list, id, id))
+                .unwrap_or(false)
+        };
+        if let Ok(cur) = manager.GetCurrentSession() {
+            let app_id = cur
+                .SourceAppUserModelId()
+                .map(|s| s.to_string_lossy())
+                .unwrap_or_default();
+            if !is_ignored_id(&app_id) {
+                return Some(cur);
+            }
+        }
+        let sessions = manager.GetSessions().ok()?;
+        let count = sessions.Size().ok()?;
+        for i in 0..count {
+            let Ok(s) = sessions.GetAt(i) else { continue };
+            let app_id = s
+                .SourceAppUserModelId()
+                .map(|v| v.to_string_lossy())
+                .unwrap_or_default();
+            if is_ignored_id(&app_id) {
+                continue;
+            }
+            let playing = s
+                .GetPlaybackInfo()
+                .and_then(|p| p.PlaybackStatus())
+                .is_ok_and(|st| st == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+            if playing {
+                return Some(s);
+            }
+        }
+        None
     };
 
     let mut last_track_id = String::new();
     let mut cached_art: Option<AlbumArt> = None;
+    let mut retried_art = false;
     let mut last_sent_sig = String::new();
-    let mut last_poll = Instant::now() - Duration::from_secs(1);
+    let mut last_poll: Option<Instant> = None;
 
     loop {
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            if let Ok(session) = manager.GetCurrentSession() {
-                match cmd {
-                    MediaCommand::PlayPause => {
-                        let _ = session.TryTogglePlayPauseAsync();
-                    }
-                    MediaCommand::Next => {
-                        let _ = session.TrySkipNextAsync();
-                    }
-                    MediaCommand::Previous => {
-                        let _ = session.TrySkipPreviousAsync();
-                    }
-                }
-            }
-            last_poll = Instant::now() - Duration::from_secs(1);
-        }
-
-        if last_poll.elapsed() >= Duration::from_millis(300) {
-            last_poll = Instant::now();
-            let snapshot = match manager.GetCurrentSession() {
-                Ok(session) => {
+        if last_poll.is_none_or(|t| t.elapsed() >= Duration::from_millis(300)) {
+            last_poll = Some(Instant::now());
+            let skip_flag = skip_short_or_untitled.load(Ordering::Relaxed);
+            let snapshot = match pick_session() {
+                Some(session) => {
                     let app_id = session
                         .SourceAppUserModelId()
                         .map(|s| s.to_string_lossy())
                         .unwrap_or_default();
+                    let playback = session.GetPlaybackInfo().ok();
+                    let status = playback
+                        .as_ref()
+                        .and_then(|p| p.PlaybackStatus().ok())
+                        .map(|s| {
+                            if s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
+                                PlaybackStatus::Playing
+                            } else if s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused {
+                                PlaybackStatus::Paused
+                            } else {
+                                PlaybackStatus::Stopped
+                            }
+                        })
+                        .unwrap_or(PlaybackStatus::Stopped);
 
-                    let is_ignored = ignored_apps
-                        .read()
-                        .map(|list| is_app_ignored(&list, &app_id, &app_id))
-                        .unwrap_or(false);
+                    let props = session
+                        .TryGetMediaPropertiesAsync()
+                        .and_then(|op| op.get())
+                        .ok();
 
-                    if is_ignored {
+                    let title = props
+                        .as_ref()
+                        .and_then(|p| p.Title().ok())
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default();
+                    let artist = props
+                        .as_ref()
+                        .and_then(|p| p.Artist().ok())
+                        .map(|s| s.to_string_lossy())
+                        .unwrap_or_default();
+                    let timeline = session.GetTimelineProperties().ok();
+                    let position_ms = timeline
+                        .as_ref()
+                        .and_then(|t| t.Position().ok())
+                        .map(|ts| (ts.Duration / 10_000).max(0) as u64)
+                        .unwrap_or(0);
+                    let duration_ms = timeline
+                        .as_ref()
+                        .and_then(|t| t.EndTime().ok())
+                        .map(|ts| (ts.Duration / 10_000).max(0) as u64)
+                        .unwrap_or(0);
+
+                    if should_filter_media(&title, status, duration_ms, skip_flag) {
                         None
                     } else {
-                        let playback = session.GetPlaybackInfo().ok();
-                        let status = playback
-                            .as_ref()
-                            .and_then(|p| p.PlaybackStatus().ok())
-                            .map(|s| {
-                                if s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing {
-                                    PlaybackStatus::Playing
-                                } else if s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Paused {
-                                    PlaybackStatus::Paused
-                                } else {
-                                    PlaybackStatus::Stopped
-                                }
-                            })
-                            .unwrap_or(PlaybackStatus::Stopped);
-
-                        let props = session
-                            .TryGetMediaPropertiesAsync()
-                            .and_then(|op| op.get())
-                            .ok();
-
-                        let title = props
-                            .as_ref()
-                            .and_then(|p| p.Title().ok())
-                            .map(|s| s.to_string_lossy())
-                            .unwrap_or_default();
-                        let artist = props
-                            .as_ref()
-                            .and_then(|p| p.Artist().ok())
-                            .map(|s| s.to_string_lossy())
-                            .unwrap_or_default();
-                        let timeline = session.GetTimelineProperties().ok();
-                        let position_ms = timeline
-                            .as_ref()
-                            .and_then(|t| t.Position().ok())
-                            .map(|ts| (ts.Duration / 10_000).max(0) as u64)
-                            .unwrap_or(0);
-                        let duration_ms = timeline
-                            .as_ref()
-                            .and_then(|t| t.EndTime().ok())
-                            .map(|ts| (ts.Duration / 10_000).max(0) as u64)
-                            .unwrap_or(0);
-
                         let track_id = format!("{app_id}|{artist}|{title}|{duration_ms}");
                         if track_id != last_track_id {
-                            last_track_id = track_id.clone();
-                            cached_art = props
-                                .as_ref()
-                                .and_then(|p| p.Thumbnail().ok())
-                                .and_then(|thumb| decode_thumbnail_bgra(&thumb));
+                            last_track_id = track_id;
+                            retried_art = false;
+                            cached_art = wic_factory.as_ref().and_then(|f| {
+                                props
+                                    .as_ref()
+                                    .and_then(|p| p.Thumbnail().ok())
+                                    .and_then(|thumb| decode_thumbnail_bgra(f, &thumb))
+                            });
+                        } else if cached_art.is_none() && !retried_art {
+                            retried_art = true;
+                            cached_art = wic_factory.as_ref().and_then(|f| {
+                                props
+                                    .as_ref()
+                                    .and_then(|p| p.Thumbnail().ok())
+                                    .and_then(|thumb| decode_thumbnail_bgra(f, &thumb))
+                            });
                         }
 
-                        if title.trim().is_empty() && status == PlaybackStatus::Stopped {
-                            None
-                        } else {
-                            Some(MediaSnapshot {
-                                app_id,
-                                title,
-                                artist,
-                                status,
-                                position_ms,
-                                duration_ms,
-                                updated_at: Instant::now(),
-                                art: cached_art.clone(),
-                            })
-                        }
+                        Some(MediaSnapshot {
+                            app_id,
+                            title,
+                            artist,
+                            status,
+                            position_ms,
+                            duration_ms,
+                            updated_at: Instant::now(),
+                            art: cached_art.clone(),
+                        })
                     }
                 }
-                Err(_) => None,
+                None => {
+                    last_track_id.clear();
+                    cached_art = None;
+                    retried_art = false;
+                    None
+                }
             };
 
             let sig = match &snapshot {
@@ -188,23 +258,44 @@ fn run_smtc_worker(
             }
         }
 
-        thread::sleep(Duration::from_millis(80));
+        match cmd_rx.recv_timeout(Duration::from_millis(300)) {
+            Ok(cmd) => {
+                let mut pending = Some(cmd);
+                while let Some(c) = pending.take().or_else(|| cmd_rx.try_recv().ok()) {
+                    if let Some(session) = pick_session() {
+                        match c {
+                            MediaCommand::PlayPause => {
+                                let _ = session.TryTogglePlayPauseAsync();
+                            }
+                            MediaCommand::Next => {
+                                let _ = session.TrySkipNextAsync();
+                            }
+                            MediaCommand::Previous => {
+                                let _ = session.TrySkipPreviousAsync();
+                            }
+                        }
+                    }
+                }
+                last_poll = None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
 }
 
 #[cfg(windows)]
 fn decode_thumbnail_bgra(
+    factory: &windows::Win32::Graphics::Imaging::IWICImagingFactory,
     thumb: &windows::Storage::Streams::IRandomAccessStreamReference,
 ) -> Option<AlbumArt> {
     use windows::Storage::Streams::DataReader;
+    use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
-        WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant, WICBitmapPaletteTypeCustom,
-        WICDecodeMetadataCacheOnDemand,
+        GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, WICBitmapInterpolationModeFant,
+        WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
     };
     use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
-    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-    use windows::Win32::Foundation::HGLOBAL;
 
     let stream = thumb.OpenReadAsync().ok()?.get().ok()?;
     let size = stream.Size().ok()?;
@@ -223,10 +314,10 @@ fn decode_thumbnail_bgra(
         if hr.is_err() {
             return None;
         }
-        istream.Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None).ok()?;
+        istream
+            .Seek(0, windows::Win32::System::Com::STREAM_SEEK_SET, None)
+            .ok()?;
 
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
         let decoder = factory
             .CreateDecoderFromStream(&istream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .ok()?;
@@ -252,7 +343,9 @@ fn decode_thumbnail_bgra(
 
         let stride = target * 4;
         let mut bgra = vec![0u8; (stride * target) as usize];
-        converter.CopyPixels(std::ptr::null(), stride, &mut bgra).ok()?;
+        converter
+            .CopyPixels(std::ptr::null(), stride, &mut bgra)
+            .ok()?;
 
         Some(AlbumArt {
             width: target,
@@ -265,7 +358,23 @@ fn decode_thumbnail_bgra(
 #[cfg(not(windows))]
 fn run_smtc_worker(
     _ignored_apps: Arc<RwLock<Vec<String>>>,
+    _skip_short_or_untitled: Arc<AtomicBool>,
     _cmd_rx: Receiver<MediaCommand>,
     _app_tx: Sender<AppEvent>,
 ) {
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_untitled_and_short_media_when_enabled() {
+        assert!(should_filter_media("", PlaybackStatus::Stopped, 0, false));
+        assert!(!should_filter_media("", PlaybackStatus::Playing, 120_000, false));
+        assert!(should_filter_media("", PlaybackStatus::Playing, 120_000, true));
+        assert!(should_filter_media("Ding", PlaybackStatus::Playing, 5_000, true));
+        assert!(!should_filter_media("Song", PlaybackStatus::Playing, 180_000, true));
+        assert!(!should_filter_media("Live", PlaybackStatus::Playing, 0, true));
+    }
 }

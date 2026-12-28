@@ -6,7 +6,7 @@ use crate::services::calendar::{
 };
 use crate::services::lyrics::{active_line_index, LyricsState};
 use crate::services::notifications::NotificationAccessState;
-use crate::services::prayer::{format_countdown, PrayerName};
+use crate::services::prayer::format_countdown;
 use crate::services::weather::{WeatherIcon, WeatherState};
 use crate::state::{FocusPhase, IslandMode, IslandState, PrayerLoadState};
 use chrono::{Datelike, Local, Timelike, Weekday};
@@ -24,13 +24,13 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-    DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_NEAR,
-    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_TEXT_ALIGNMENT_CENTER,
-    DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWRITE_WORD_WRAPPING_WRAP,
+    IDWriteFactory, IDWriteTextFormat, IDWriteTypography, DWRITE_FONT_FEATURE,
+    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
+    DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_MEDIUM,
+    DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING,
+    DWRITE_WORD_WRAPPING_NO_WRAP, DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Foundation::Numerics::Matrix3x2;
@@ -57,7 +57,7 @@ pub const TEXT_ERROR: u32 = 0xFCA5A5;
 pub const SURFACE_MUTED_RED: u32 = 0x2B1418;
 pub const SKY_BG: u32 = 0x0E121B;
 
-fn color(hex: u32, alpha: f32) -> D2D1_COLOR_F {
+pub(super) fn color(hex: u32, alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
         r: ((hex >> 16) & 0xFF) as f32 / 255.0,
         g: ((hex >> 8) & 0xFF) as f32 / 255.0,
@@ -82,7 +82,6 @@ pub struct SliderTrack {
 pub struct HitRegion {
     pub rect: D2D_RECT_F,
     pub action: UiAction,
-    pub is_interactive: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -112,6 +111,8 @@ pub struct IslandRenderer {
     fmt_tiny_left: IDWriteTextFormat,
     art_key: String,
     art_bitmap: Option<ID2D1Bitmap>,
+    cached_brush: Option<ID2D1SolidColorBrush>,
+    tabular_typo: Option<IDWriteTypography>,
     started_at: Instant,
     elevated_alpha: f32,
 }
@@ -148,6 +149,14 @@ impl IslandRenderer {
             }
         };
 
+        let tabular_typo = unsafe {
+            dw.CreateTypography().ok().inspect(|t| {
+                let _ = t.AddFontFeature(DWRITE_FONT_FEATURE {
+                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
+                    parameter: 1,
+                });
+            })
+        };
         let c = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
         let n = DWRITE_PARAGRAPH_ALIGNMENT_NEAR;
         Ok(Self {
@@ -168,6 +177,8 @@ impl IslandRenderer {
             fmt_tiny_left: make_fmt(10.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
             art_key: String::new(),
             art_bitmap: None,
+            cached_brush: None,
+            tabular_typo,
             started_at: Instant::now(),
             elevated_alpha: 1.0,
         })
@@ -176,6 +187,7 @@ impl IslandRenderer {
     pub fn invalidate_gpu(&mut self) {
         self.art_key.clear();
         self.art_bitmap = None;
+        self.cached_brush = None;
     }
 
     fn ensure_art_bitmap(
@@ -192,6 +204,15 @@ impl IslandRenderer {
         if self.art_key == key && self.art_bitmap.is_some() {
             return self.art_bitmap.clone();
         }
+        let Some(stride) = art.width.checked_mul(4) else {
+            return None;
+        };
+        let Some(expected_len) = stride.checked_mul(art.height) else {
+            return None;
+        };
+        if art.width == 0 || art.height == 0 || art.bgra.len() < expected_len as usize {
+            return None;
+        }
         let props = D2D1_BITMAP_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -205,7 +226,7 @@ impl IslandRenderer {
             height: art.height,
         };
         let bmp = unsafe {
-            ID2D1RenderTarget::CreateBitmap(ctx, size, Some(art.bgra.as_ptr() as *const _), art.width * 4, &props)
+            ID2D1RenderTarget::CreateBitmap(ctx, size, Some(art.bgra.as_ptr() as *const _), stride, &props)
                 .ok()?
         };
         self.art_key = key.to_string();
@@ -257,8 +278,26 @@ impl IslandRenderer {
             } else {
                 (SURFACE_BASE, 0.97)
             };
-            let brush = ID2D1RenderTarget::CreateSolidColorBrush(ctx, &color(shell_hex, shell_alpha), None)
-                .expect("solid brush");
+            let brush = if let Some(b) = &self.cached_brush {
+                b.SetColor(&color(shell_hex, shell_alpha));
+                b.clone()
+            } else {
+                let Ok(b) = ID2D1RenderTarget::CreateSolidColorBrush(
+                    ctx,
+                    &color(shell_hex, shell_alpha),
+                    None,
+                ) else {
+                    return RenderFrameOutput {
+                        pill_rect,
+                        corner_radius: radius,
+                        side_rect,
+                        hits,
+                        sliders,
+                    };
+                };
+                self.cached_brush = Some(b.clone());
+                b
+            };
 
             let border_hex = if state.current_mode == IslandMode::PrayerAlert {
                 ACCENT_AMBER
@@ -327,7 +366,7 @@ impl IslandRenderer {
                         bottom: pill_rect.bottom,
                     };
                     self.draw_tabular_text(ctx, dw, &clock, &self.fmt_slim, tr, &brush, if focus_run { ACCENT_EMERALD } else { TEXT_PRIMARY });
-                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand, is_interactive: true });
+                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand });
                 }
                 IslandMode::Standby => {
                     let focus_run = state.focus.is_running();
@@ -359,7 +398,7 @@ impl IslandRenderer {
                         bottom: pill_rect.bottom,
                     };
                     self.draw_tabular_text(ctx, dw, &clock, &self.fmt_clock, tr, &brush, TEXT_PRIMARY);
-                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand, is_interactive: true });
+                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand });
                 }
                 IslandMode::Preview => {
                     let label = if let Some(m) = &state.media {
@@ -376,11 +415,11 @@ impl IslandRenderer {
                         format!("{}  {}", format_short_id_date(now_local), now_local.format("%H:%M"))
                     };
                     self.draw_text(ctx, &label, &self.fmt_body_med, inset(pill_rect, 14.0, 0.0), &brush, TEXT_PRIMARY);
-                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand, is_interactive: true });
+                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand });
                 }
                 IslandMode::CompactMusic => {
                     self.draw_compact_music(ctx, pill_rect, state, art_bmp.as_ref(), now, reduced_motion, &brush);
-                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand, is_interactive: true });
+                    hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand });
                 }
                 IslandMode::SplitMusicPrayer => {
                     let ps = state.prayer_status(now_dt);
@@ -396,12 +435,12 @@ impl IslandRenderer {
                             let badge = format!("{} {}", ps.next_name.label(), format_countdown(ps.remaining_secs));
                             self.draw_tabular_text(ctx, dw, &badge, &self.fmt_meta_center, right_rect, &brush, ACCENT_AMBER);
                         }
-                        hits.push(HitRegion { rect: right_rect, action: UiAction::SwapSplitFocus, is_interactive: true });
-                        hits.push(HitRegion { rect: left_rect, action: UiAction::ToggleExpand, is_interactive: true });
+                        hits.push(HitRegion { rect: right_rect, action: UiAction::SwapSplitFocus });
+                        hits.push(HitRegion { rect: left_rect, action: UiAction::ToggleExpand });
                     } else if let Some(ps) = ps {
                         let label = format!("Menuju {} {} ({})", ps.next_name.label(), ps.next_time.format("%H:%M"), format_countdown(ps.remaining_secs));
                         self.draw_tabular_text(ctx, dw, &label, &self.fmt_clock, inset(pill_rect, 14.0, 0.0), &brush, ACCENT_AMBER);
-                        hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand, is_interactive: true });
+                        hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand });
                     }
                 }
                 IslandMode::PrayerAlert => {
@@ -413,7 +452,7 @@ impl IslandRenderer {
                         self.draw_text(ctx, &state.config.prayer.city_name, &self.fmt_meta, D2D_RECT_F { left: pill_rect.left + 36.0, top: pill_rect.top + 30.0, right: pill_rect.right - 78.0, bottom: pill_rect.bottom - 8.0 }, &brush, TEXT_SECONDARY);
                         let btn = D2D_RECT_F { left: pill_rect.right - 72.0, top: pill_rect.top + 15.0, right: pill_rect.right - 14.0, bottom: pill_rect.bottom - 15.0 };
                         self.draw_button(ctx, btn, "Tutup", true, state.focused_control_index == Some(0), &brush);
-                        hits.push(HitRegion { rect: btn, action: UiAction::DismissPrayerAlert, is_interactive: true });
+                        hits.push(HitRegion { rect: btn, action: UiAction::DismissPrayerAlert });
                     }
                 }
                 IslandMode::FocusAlert => {
@@ -424,7 +463,7 @@ impl IslandRenderer {
                     self.draw_text(ctx, "Istirahat sejenak sebelum sesi berikutnya.", &self.fmt_meta, D2D_RECT_F { left: pill_rect.left + 36.0, top: pill_rect.top + 29.0, right: pill_rect.right - 78.0, bottom: pill_rect.bottom - 8.0 }, &brush, TEXT_SECONDARY);
                     let btn = D2D_RECT_F { left: pill_rect.right - 72.0, top: pill_rect.top + 14.0, right: pill_rect.right - 14.0, bottom: pill_rect.bottom - 14.0 };
                     self.draw_button(ctx, btn, "Tutup", true, state.focused_control_index == Some(0), &brush);
-                    hits.push(HitRegion { rect: btn, action: UiAction::DismissFocusAlert, is_interactive: true });
+                    hits.push(HitRegion { rect: btn, action: UiAction::DismissFocusAlert });
                 }
                 IslandMode::NotificationToast => {
                     if let Some(toast) = &state.active_toast {
@@ -441,11 +480,10 @@ impl IslandRenderer {
                         hits.push(HitRegion {
                             rect: click_area,
                             action: UiAction::ClickNotification { id: toast.item.id, app_id: toast.item.app_id.clone(), app_name: toast.item.app_name.clone() },
-                            is_interactive: true,
                         });
                         let btn = D2D_RECT_F { left: pill_rect.right - 58.0, top: pill_rect.top + 19.0, right: pill_rect.right - 14.0, bottom: pill_rect.bottom - 19.0 };
                         self.draw_button(ctx, btn, "X", false, state.focused_control_index == Some(0), &brush);
-                        hits.push(HitRegion { rect: btn, action: UiAction::DismissNotification(toast.item.id), is_interactive: true });
+                        hits.push(HitRegion { rect: btn, action: UiAction::DismissNotification(toast.item.id) });
                     }
                 }
                 IslandMode::Expanded(tab) => {
@@ -496,7 +534,6 @@ impl IslandRenderer {
                     hits.push(HitRegion {
                         rect: sr,
                         action: UiAction::ControlToggleMicMute,
-                        is_interactive: true,
                     });
                     side_rect = Some((sr, srad));
                 }
@@ -647,7 +684,7 @@ impl IslandRenderer {
                 brush.SetColor(&color(ACCENT_EMERALD, 1.0));
                 ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ir, radiusX: 13.0, radiusY: 13.0 }, brush, 2.0, None);
             }
-            hits.push(HitRegion { rect: ir, action: UiAction::SwitchTab(*t), is_interactive: true });
+            hits.push(HitRegion { rect: ir, action: UiAction::SwitchTab(*t) });
             x += iw + 3.0;
         }
 
@@ -659,7 +696,7 @@ impl IslandRenderer {
             brush.SetColor(&color(ACCENT_EMERALD, 1.0));
             ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: gear_r, radiusX: 13.0, radiusY: 13.0 }, brush, 2.0, None);
         }
-        hits.push(HitRegion { rect: gear_r, action: UiAction::OpenSettings, is_interactive: true });
+        hits.push(HitRegion { rect: gear_r, action: UiAction::OpenSettings });
 
         let cx = (close_r.left + close_r.right) * 0.5;
         let cy = (close_r.top + close_r.bottom) * 0.5;
@@ -670,7 +707,7 @@ impl IslandRenderer {
             brush.SetColor(&color(ACCENT_EMERALD, 1.0));
             ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: close_r, radiusX: 13.0, radiusY: 13.0 }, brush, 2.0, None);
         }
-        hits.push(HitRegion { rect: close_r, action: UiAction::Collapse, is_interactive: true });
+        hits.push(HitRegion { rect: close_r, action: UiAction::Collapse });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -718,9 +755,9 @@ impl IslandRenderer {
         self.draw_text(ctx, "<<", &self.fmt_tiny_center, btn_prev, brush, TEXT_PRIMARY);
         self.draw_text(ctx, pp_lbl, &self.fmt_meta_center, btn_pp, brush, TEXT_ON_ACCENT);
         self.draw_text(ctx, ">>", &self.fmt_tiny_center, btn_next, brush, TEXT_PRIMARY);
-        hits.push(HitRegion { rect: btn_prev, action: UiAction::MediaPrev, is_interactive: true });
-        hits.push(HitRegion { rect: btn_pp, action: UiAction::MediaPlayPause, is_interactive: true });
-        hits.push(HitRegion { rect: btn_next, action: UiAction::MediaNext, is_interactive: true });
+        hits.push(HitRegion { rect: btn_prev, action: UiAction::MediaPrev });
+        hits.push(HitRegion { rect: btn_pp, action: UiAction::MediaPlayPause });
+        hits.push(HitRegion { rect: btn_next, action: UiAction::MediaNext });
 
         // Prominent 3-line centered synced lyrics pane.
         let pos_ms = m.current_position_ms(now);
@@ -788,7 +825,7 @@ impl IslandRenderer {
             self.draw_text(ctx, &state.config.prayer.city_name, &self.fmt_meta_right, D2D_RECT_F { left: body.right - 196.0, right: body.right - 68.0, bottom: body.top + 22.0, ..body }, brush, TEXT_SECONDARY);
             let reset_r = D2D_RECT_F { left: body.right - 60.0, top: body.top + 1.0, right: body.right, bottom: body.top + 21.0 };
             self.draw_button(ctx, reset_r, "Hari ini", false, false, brush);
-            hits.push(HitRegion { rect: reset_r, action: UiAction::CalendarResetToday, is_interactive: true });
+            hits.push(HitRegion { rect: reset_r, action: UiAction::CalendarResetToday });
         } else {
             self.draw_text(ctx, &top_date, &self.fmt_heading, D2D_RECT_F { right: body.right - 125.0, bottom: body.top + 22.0, ..body }, brush, TEXT_PRIMARY);
             self.draw_text(ctx, &state.config.prayer.city_name, &self.fmt_meta_right, D2D_RECT_F { left: body.right - 125.0, bottom: body.top + 22.0, ..body }, brush, TEXT_SECONDARY);
@@ -801,8 +838,8 @@ impl IslandRenderer {
         self.draw_text(ctx, "<", &self.fmt_meta_center, prev_r, brush, TEXT_SECONDARY);
         self.draw_text(ctx, &format_id_month_year(state.calendar_year, state.calendar_month), &self.fmt_meta_center, D2D_RECT_F { left: prev_r.right, top: nav_y, right: next_r.left, bottom: nav_y + 22.0 }, brush, TEXT_PRIMARY);
         self.draw_text(ctx, ">", &self.fmt_meta_center, next_r, brush, TEXT_SECONDARY);
-        hits.push(HitRegion { rect: prev_r, action: UiAction::CalendarPrevMonth, is_interactive: true });
-        hits.push(HitRegion { rect: next_r, action: UiAction::CalendarNextMonth, is_interactive: true });
+        hits.push(HitRegion { rect: prev_r, action: UiAction::CalendarPrevMonth });
+        hits.push(HitRegion { rect: next_r, action: UiAction::CalendarNextMonth });
 
         let cell_w = left_w / 7.0;
         let days_hdr = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"];
@@ -862,7 +899,7 @@ impl IslandRenderer {
                     brush,
                 );
             }
-            hits.push(HitRegion { rect: cr, action: UiAction::CalendarSelectDate(cell.date), is_interactive: true });
+            hits.push(HitRegion { rect: cr, action: UiAction::CalendarSelectDate(cell.date) });
         }
 
         // Right summary & task panel.
@@ -949,8 +986,8 @@ impl IslandRenderer {
                     if task.done { TEXT_MUTED } else { TEXT_PRIMARY },
                 );
                 self.draw_text(ctx, "x", &self.fmt_tiny_center, del_r, brush, TEXT_MUTED);
-                hits.push(HitRegion { rect: chk_r, action: UiAction::CalendarToggleTask(task.id), is_interactive: true });
-                hits.push(HitRegion { rect: del_r, action: UiAction::CalendarDeleteTask(task.id), is_interactive: true });
+                hits.push(HitRegion { rect: chk_r, action: UiAction::CalendarToggleTask(task.id) });
+                hits.push(HitRegion { rect: del_r, action: UiAction::CalendarDeleteTask(task.id) });
                 ty += 23.0;
             }
         }
@@ -968,7 +1005,7 @@ impl IslandRenderer {
             let shown = if state.task_input_active { format!("{}|", state.task_draft) } else { state.task_draft.clone() };
             self.draw_text(ctx, &shown, &self.fmt_meta, inset(inp_r, 8.0, 0.0), brush, TEXT_PRIMARY);
         }
-        hits.push(HitRegion { rect: inp_r, action: UiAction::CalendarFocusTaskInput, is_interactive: true });
+        hits.push(HitRegion { rect: inp_r, action: UiAction::CalendarFocusTaskInput });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -987,9 +1024,6 @@ impl IslandRenderer {
         match &state.prayer {
             PrayerLoadState::Loading => {
                 self.draw_text(ctx, "Memuat jadwal sholat...", &self.fmt_body, body, brush, TEXT_SECONDARY);
-            }
-            PrayerLoadState::Error(err) => {
-                self.draw_text(ctx, &format!("Jadwal gagal dimuat: {err}"), &self.fmt_meta_wrap, body, brush, TEXT_ERROR);
             }
             PrayerLoadState::Ready { today, source, .. } => {
                 let ps = state.prayer_status(now_dt);
@@ -1146,7 +1180,6 @@ impl IslandRenderer {
                     }
                     self.draw_text(ctx, name.label(), &self.fmt_tiny_center, D2D_RECT_F { top: cr.top + 8.0, bottom: cr.top + 26.0, ..cr }, brush, if is_next { ACCENT_EMERALD } else { TEXT_SECONDARY });
                     self.draw_tabular_text(ctx, dw, &time.format("%H:%M").to_string(), &self.fmt_clock, D2D_RECT_F { top: cr.top + 26.0, bottom: cr.bottom - 6.0, ..cr }, brush, if is_next { ACCENT_EMERALD } else { TEXT_PRIMARY });
-                    let _ = PrayerName::Subuh;
                 }
             }
         }
@@ -1213,7 +1246,7 @@ impl IslandRenderer {
             brush.SetColor(&color(if active { ACCENT_EMERALD } else { BORDER_HAIRLINE }, 0.9));
             ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
             self.draw_tabular_text(ctx, dw, &format!("{mins}m"), &self.fmt_meta_center, cr, brush, if active { ACCENT_EMERALD } else { TEXT_PRIMARY });
-            hits.push(HitRegion { rect: cr, action: UiAction::FocusSetPreset(mins), is_interactive: true });
+            hits.push(HitRegion { rect: cr, action: UiAction::FocusSetPreset(mins) });
         }
 
         let btn_y = body.top + 112.0;
@@ -1227,8 +1260,8 @@ impl IslandRenderer {
         let reset_r = D2D_RECT_F { left: start_r.right + gap, top: btn_y, right: rx + rw, bottom: btn_y + btn_h };
         self.draw_button(ctx, start_r, start_lbl, true, false, brush);
         self.draw_button(ctx, reset_r, "Reset", false, false, brush);
-        hits.push(HitRegion { rect: start_r, action: UiAction::FocusStartPause, is_interactive: true });
-        hits.push(HitRegion { rect: reset_r, action: UiAction::FocusReset, is_interactive: true });
+        hits.push(HitRegion { rect: start_r, action: UiAction::FocusStartPause });
+        hits.push(HitRegion { rect: reset_r, action: UiAction::FocusReset });
     }
 
     unsafe fn draw_weather_tab(
@@ -1243,7 +1276,7 @@ impl IslandRenderer {
         self.draw_text(ctx, &state.config.prayer.city_name, &self.fmt_body_med, D2D_RECT_F { right: body.right - 90.0, bottom: body.top + 22.0, ..body }, brush, TEXT_SECONDARY);
         let ref_btn = D2D_RECT_F { left: body.right - 84.0, top: body.top, right: body.right, bottom: body.top + 22.0 };
         self.draw_button(ctx, ref_btn, "Muat Ulang", false, false, brush);
-        hits.push(HitRegion { rect: ref_btn, action: UiAction::RefreshWeather, is_interactive: true });
+        hits.push(HitRegion { rect: ref_btn, action: UiAction::RefreshWeather });
 
         match &state.weather {
             WeatherState::Loading => {
@@ -1253,7 +1286,8 @@ impl IslandRenderer {
                 self.draw_text(ctx, &format!("Cuaca gagal dimuat: {err}"), &self.fmt_meta_wrap, D2D_RECT_F { top: body.top + 36.0, ..body }, brush, TEXT_ERROR);
             }
             WeatherState::Ready(w) => {
-                draw_weather_icon(ctx, w.icon, body.left + 26.0, body.top + 60.0, 22.0, brush);
+                let sky_bg = if self.elevated_alpha < 0.99 { SURFACE_GLASS_TINT } else { SURFACE_BASE };
+                draw_weather_icon(ctx, w.icon, body.left + 26.0, body.top + 60.0, 22.0, sky_bg, brush);
                 self.draw_tabular_text(ctx, dw, &format!("{:.0}°", w.temp_c), &self.fmt_temp_xl, D2D_RECT_F { left: body.left + 62.0, top: body.top + 32.0, right: body.left + 160.0, bottom: body.top + 86.0 }, brush, TEXT_PRIMARY);
                 self.draw_text(ctx, &w.condition_label, &self.fmt_body_med, D2D_RECT_F { left: body.left + 162.0, top: body.top + 34.0, right: body.right, bottom: body.top + 56.0 }, brush, TEXT_PRIMARY);
                 self.draw_tabular_text(ctx, dw, &format!("Terasa {:.0}°  ·  Lembap {}%  ·  Angin {:.0} km/j", w.feels_like_c, w.humidity_pct, w.wind_kmh), &self.fmt_meta, D2D_RECT_F { left: body.left + 162.0, top: body.top + 56.0, right: body.right, bottom: body.top + 78.0 }, brush, TEXT_SECONDARY);
@@ -1270,7 +1304,7 @@ impl IslandRenderer {
                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, brush);
                     let day_lbl = if i == 0 { "Hari ini".to_string() } else { id_weekday_short(d.date.weekday()).to_string() };
                     self.draw_text(ctx, &day_lbl, &self.fmt_tiny_left, D2D_RECT_F { left: cr.left + 10.0, top: cr.top + 8.0, right: cr.right - 10.0, bottom: cr.top + 24.0 }, brush, TEXT_SECONDARY);
-                    draw_weather_icon(ctx, d.icon, cr.left + 20.0, cr.top + 38.0, 9.0, brush);
+                    draw_weather_icon(ctx, d.icon, cr.left + 20.0, cr.top + 38.0, 9.0, SURFACE_ELEVATED, brush);
                     self.draw_tabular_text(ctx, dw, &format!("{:.0}° / {:.0}°", d.temp_max, d.temp_min), &self.fmt_meta_right, D2D_RECT_F { left: cr.left + 32.0, top: cr.top + 26.0, right: cr.right - 10.0, bottom: cr.bottom - 4.0 }, brush, TEXT_PRIMARY);
                 }
             }
@@ -1302,16 +1336,16 @@ impl IslandRenderer {
             "Siap"
         };
         let tiles1 = [
-            ("Wi-Fi", cs.wifi_label.as_str(), cs.wifi_label != "Terputus", UiAction::ControlOpenWifi),
-            ("Bluetooth", "Pengaturan", false, UiAction::ControlOpenBluetooth),
-            ("Mode Gelap", if cs.dark_mode { "Nyala" } else { "Mati" }, cs.dark_mode, UiAction::ControlToggleDarkMode),
-            ("Mikrofon", mic_sub, cs.mic_muted || cs.mic_active, UiAction::ControlToggleMicMute),
+            ("Wi-Fi", cs.wifi_label.as_str(), cs.wifi_label != "Terputus", false, UiAction::ControlOpenWifi),
+            ("Bluetooth", "Pengaturan", false, false, UiAction::ControlOpenBluetooth),
+            ("Mode Gelap", if cs.dark_mode { "Nyala" } else { "Mati" }, cs.dark_mode, false, UiAction::ControlToggleDarkMode),
+            ("Mikrofon", mic_sub, cs.mic_active && !cs.mic_muted, cs.mic_muted, UiAction::ControlToggleMicMute),
         ];
-        for (i, (title, sub, active, act)) in tiles1.into_iter().enumerate() {
+        for (i, (title, sub, active, alert_red, act)) in tiles1.into_iter().enumerate() {
             let x = body.left + i as f32 * (r1_w + gap);
             let r = D2D_RECT_F { left: x, top: body.top, right: x + r1_w, bottom: body.top + r1_h };
-            self.draw_control_tile(ctx, r, title, sub, active, brush);
-            hits.push(HitRegion { rect: r, action: act, is_interactive: true });
+            self.draw_control_tile(ctx, r, title, sub, active, alert_red, brush);
+            hits.push(HitRegion { rect: r, action: act });
         }
 
         // Row 2: Senyap, Night light, Baterai, Kunci.
@@ -1324,16 +1358,16 @@ impl IslandRenderer {
             None => "AC".to_string(),
         };
         let tiles2 = [
-            ("Senyap", if cs.muted { "Aktif" } else { "Suara" }, cs.muted, UiAction::ControlToggleMute),
-            ("Night light", "Buka", false, UiAction::ControlOpenNightLight),
-            ("Baterai", bat_sub.as_str(), false, UiAction::ControlOpenPower),
-            ("Kunci", "Layar", false, UiAction::ControlLockScreen),
+            ("Senyap", if cs.muted { "Aktif" } else { "Suara" }, cs.muted, false, UiAction::ControlToggleMute),
+            ("Night light", "Buka", false, false, UiAction::ControlOpenNightLight),
+            ("Baterai", bat_sub.as_str(), false, false, UiAction::ControlOpenPower),
+            ("Kunci", "Layar", false, false, UiAction::ControlLockScreen),
         ];
-        for (i, (title, sub, active, act)) in tiles2.into_iter().enumerate() {
+        for (i, (title, sub, active, alert_red, act)) in tiles2.into_iter().enumerate() {
             let x = body.left + i as f32 * (r2_w + gap);
             let r = D2D_RECT_F { left: x, top: r2_y, right: x + r2_w, bottom: r2_y + r2_h };
-            self.draw_control_tile(ctx, r, title, sub, active, brush);
-            hits.push(HitRegion { rect: r, action: act, is_interactive: true });
+            self.draw_control_tile(ctx, r, title, sub, active, alert_red, brush);
+            hits.push(HitRegion { rect: r, action: act });
         }
 
         // Row 3: Interactive Volume & Brightness capsule sliders.
@@ -1365,14 +1399,22 @@ impl IslandRenderer {
         title: &str,
         sub: &str,
         active: bool,
+        alert_red: bool,
         brush: &ID2D1SolidColorBrush,
     ) {
         let rr = D2D1_ROUNDED_RECT { rect, radiusX: 12.0, radiusY: 12.0 };
-        brush.SetColor(&color(if active { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, if active { 1.0 } else { self.elevated_alpha }));
+        let (fill_hex, fill_alpha, border_hex, title_hex) = if alert_red {
+            (SURFACE_MUTED_RED, 0.92, TEXT_ERROR, TEXT_ERROR)
+        } else if active {
+            (SURFACE_ACCENT_TINT, 1.0, ACCENT_EMERALD, ACCENT_EMERALD)
+        } else {
+            (SURFACE_ELEVATED, self.elevated_alpha, BORDER_HAIRLINE, TEXT_PRIMARY)
+        };
+        brush.SetColor(&color(fill_hex, fill_alpha));
         ctx.FillRoundedRectangle(&rr, brush);
-        brush.SetColor(&color(if active { ACCENT_EMERALD } else { BORDER_HAIRLINE }, 0.85));
+        brush.SetColor(&color(border_hex, 0.85));
         ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
-        self.draw_text(ctx, title, &self.fmt_tiny_left, D2D_RECT_F { left: rect.left + 10.0, top: rect.top + 6.0, right: rect.right - 8.0, bottom: rect.top + 22.0 }, brush, if active { ACCENT_EMERALD } else { TEXT_PRIMARY });
+        self.draw_text(ctx, title, &self.fmt_tiny_left, D2D_RECT_F { left: rect.left + 10.0, top: rect.top + 6.0, right: rect.right - 8.0, bottom: rect.top + 22.0 }, brush, title_hex);
         self.draw_text(ctx, sub, &self.fmt_meta, D2D_RECT_F { left: rect.left + 10.0, top: rect.top + 22.0, right: rect.right - 8.0, bottom: rect.bottom - 6.0 }, brush, TEXT_SECONDARY);
     }
 
@@ -1440,7 +1482,6 @@ impl IslandRenderer {
             hits.push(HitRegion {
                 rect: row,
                 action: UiAction::ClickNotification { id: item.id, app_id: item.app_id.clone(), app_name: item.app_name.clone() },
-                is_interactive: true,
             });
             y += 52.0;
         }
@@ -1495,9 +1536,8 @@ impl IslandRenderer {
     ) {
         let w: Vec<u16> = text.encode_utf16().collect();
         if let Ok(layout) = dw.CreateTextLayout(&w, fmt, (rect.right - rect.left).max(1.0), (rect.bottom - rect.top).max(1.0)) {
-            if let Ok(typo) = dw.CreateTypography() {
-                let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 });
-                let _ = layout.SetTypography(&typo, windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
+            if let Some(typo) = &self.tabular_typo {
+                let _ = layout.SetTypography(typo, windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
             }
             brush.SetColor(&color(hex, 1.0));
             ctx.DrawTextLayout(D2D_POINT_2F { x: rect.left, y: rect.top }, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
@@ -1655,6 +1695,7 @@ unsafe fn draw_weather_icon(
     cx: f32,
     cy: f32,
     r: f32,
+    cutout_hex: u32,
     brush: &ID2D1SolidColorBrush,
 ) {
     match icon {
@@ -1666,7 +1707,7 @@ unsafe fn draw_weather_icon(
         WeatherIcon::ClearNight => {
             brush.SetColor(&color(TEXT_PRIMARY, 1.0));
             ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: r * 0.6, radiusY: r * 0.6 }, brush);
-            brush.SetColor(&color(SURFACE_BASE, 1.0));
+            brush.SetColor(&color(cutout_hex, 1.0));
             ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx + r * 0.25, y: cy - r * 0.2 }, radiusX: r * 0.5, radiusY: r * 0.5 }, brush);
         }
         WeatherIcon::PartlyCloudy => {
@@ -1758,7 +1799,7 @@ fn cubic_bezier_pt(
     }
 }
 
-fn inset(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
+pub(super) fn inset(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left + dx, top: r.top + dy, right: r.right - dx, bottom: r.bottom - dy }
 }
 

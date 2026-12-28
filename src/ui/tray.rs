@@ -1,12 +1,13 @@
+use super::wide;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
-    SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_SEPARATOR, MF_STRING,
-    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP,
+    PostMessageW, SetForegroundWindow, TrackPopupMenu, HICON, ICONINFO, MF_SEPARATOR, MF_STRING,
+    TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_NULL,
 };
 
 pub const WM_TRAYICON: u32 = WM_APP + 10;
@@ -23,13 +24,19 @@ pub struct TrayIcon {
 impl TrayIcon {
     pub fn new(hwnd: HWND) -> Self {
         let icon = create_simple_tray_icon();
+        let tray = Self { hwnd, icon };
+        tray.re_add();
+        tray
+    }
+
+    pub fn re_add(&self) {
         let mut nid = NOTIFYICONDATAW::default();
         nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        nid.hWnd = hwnd;
+        nid.hWnd = self.hwnd;
         nid.uID = 1;
         nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         nid.uCallbackMessage = WM_TRAYICON;
-        nid.hIcon = icon;
+        nid.hIcon = self.icon;
         let tip = "Lily-Land (Dynamic Island)";
         for (i, ch) in tip.encode_utf16().enumerate().take(nid.szTip.len() - 1) {
             nid.szTip[i] = ch;
@@ -37,7 +44,6 @@ impl TrayIcon {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_ADD, &nid);
         }
-        Self { hwnd, icon }
     }
 
     pub fn show_context_menu(hwnd: HWND) -> Option<usize> {
@@ -67,6 +73,7 @@ impl TrayIcon {
                 None,
             );
             let _ = DestroyMenu(menu);
+            let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
             if cmd.0 > 0 {
                 Some(cmd.0 as usize)
             } else {
@@ -89,10 +96,6 @@ impl Drop for TrayIcon {
             }
         }
     }
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 pub fn create_simple_tray_icon() -> HICON {

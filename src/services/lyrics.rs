@@ -1,11 +1,13 @@
+use crate::services::{atomic_write_file, http_agent, now_unix};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 const NEGATIVE_CACHE_TTL_SECS: u64 = 60 * 60 * 24 * 3; // 3 days
+const MAX_LYRICS_CACHE_FILES: usize = 500;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LyricLine {
@@ -45,7 +47,7 @@ struct LrclibResponse {
 
 pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
     let mut lines = Vec::new();
-    for line in raw.lines() {
+    for line in raw.trim_start_matches('\u{FEFF}').lines() {
         let mut rest = line.trim();
         let mut timestamps = Vec::new();
         while rest.starts_with('[') {
@@ -55,9 +57,10 @@ pub fn parse_lrc(raw: &str) -> Vec<LyricLine> {
                 timestamps.push(ms);
                 rest = rest[end + 1..].trim_start();
             } else {
-                // Skip metadata tags such as [ar:...], [ti:...], [offset:...].
-                timestamps.clear();
-                rest = "";
+                // Only discard metadata lines like [ar:...] before any timestamp tag.
+                if timestamps.is_empty() {
+                    rest = "";
+                }
                 break;
             }
         }
@@ -102,7 +105,9 @@ fn parse_timestamp_tag(tag: &str) -> Option<u64> {
         }
         _ => return None,
     };
-    Some(minutes * 60_000 + seconds * 1_000 + millis)
+    let min_ms = minutes.checked_mul(60_000)?;
+    let sec_ms = seconds.checked_mul(1_000)?;
+    min_ms.checked_add(sec_ms)?.checked_add(millis)
 }
 
 pub fn active_line_index(lines: &[LyricLine], pos_ms: u64) -> Option<usize> {
@@ -146,13 +151,6 @@ fn cache_file_path(cache_root: &Path, key: &str) -> PathBuf {
         .join(format!("{}.json", sanitize_cache_key(key)))
 }
 
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
-}
-
 fn read_cache(cache_root: &Path, key: &str, current_unix: u64) -> Option<Option<LrcTrack>> {
     let path = cache_file_path(cache_root, key);
     let raw = fs::read_to_string(path).ok()?;
@@ -167,15 +165,38 @@ fn read_cache(cache_root: &Path, key: &str, current_unix: u64) -> Option<Option<
 
 fn write_cache(cache_root: &Path, key: &str, track: Option<&LrcTrack>, current_unix: u64) {
     let path = cache_file_path(cache_root, key);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
     let payload = CachedLyrics {
         cached_at_unix: current_unix,
         track: track.cloned(),
     };
     if let Ok(json) = serde_json::to_string(&payload) {
-        let _ = fs::write(path, json);
+        let _ = atomic_write_file(&path, json.as_bytes());
+    }
+}
+
+fn prune_lyrics_cache(cache_root: &Path, max_files: usize) {
+    let dir = cache_root.join("lyrics");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return;
+    };
+    let mut files: Vec<(SystemTime, PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                return None;
+            }
+            let modified = e.metadata().and_then(|m| m.modified()).ok()?;
+            Some((modified, p))
+        })
+        .collect();
+    if files.len() <= max_files {
+        return;
+    }
+    files.sort_by_key(|(m, _)| *m);
+    let remove_count = files.len() - max_files;
+    for (_, p) in files.into_iter().take(remove_count) {
+        let _ = fs::remove_file(p);
     }
 }
 
@@ -196,12 +217,12 @@ fn lrclib_response_to_track(resp: LrclibResponse) -> Option<LrcTrack> {
     }
 }
 
-fn fetch_lrclib(artist: &str, title: &str, duration_secs: u64) -> Result<Option<LrcTrack>, String> {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(6))
-        .user_agent("Lily-Land/0.1 (Windows Desktop Shell)")
-        .build();
-
+fn fetch_lrclib(
+    agent: &ureq::Agent,
+    artist: &str,
+    title: &str,
+    duration_secs: u64,
+) -> Result<Option<LrcTrack>, String> {
     let mut req = agent
         .get("https://lrclib.net/api/get")
         .query("artist_name", artist.trim())
@@ -217,7 +238,7 @@ fn fetch_lrclib(artist: &str, title: &str, duration_secs: u64) -> Result<Option<
                 .map_err(|e| format!("Respons lirik tidak valid: {e}"))?;
             Ok(lrclib_response_to_track(body))
         }
-        Err(ureq::Error::Status(404, _)) => search_lrclib_fallback(&agent, artist, title),
+        Err(ureq::Error::Status(404, _)) => search_lrclib_fallback(agent, artist, title),
         Err(ureq::Error::Status(code, _)) => {
             Err(format!("LRCLIB mengembalikan status HTTP {code}"))
         }
@@ -267,6 +288,8 @@ impl LyricsService {
     pub fn spawn(cache_root: PathBuf, app_tx: Sender<crate::events::AppEvent>) -> Self {
         let (tx, rx): (Sender<LyricsRequest>, Receiver<LyricsRequest>) = mpsc::channel();
         thread::spawn(move || {
+            prune_lyrics_cache(&cache_root, MAX_LYRICS_CACHE_FILES);
+            let agent = http_agent(6);
             while let Ok(mut req) = rx.recv() {
                 // Coalesce queued track changes so rapid skips only fetch the newest track.
                 while let Ok(newer) = rx.try_recv() {
@@ -279,7 +302,7 @@ impl LyricsService {
                 let state = if let Some(cached) = read_cache(&cache_root, &req.track_key, unix) {
                     track_option_to_state(cached)
                 } else {
-                    match fetch_lrclib(&req.artist, &req.title, req.duration_secs) {
+                    match fetch_lrclib(&agent, &req.artist, &req.title, req.duration_secs) {
                         Ok(track) => {
                             write_cache(&cache_root, &req.track_key, track.as_ref(), unix);
                             track_option_to_state(track)
@@ -401,5 +424,24 @@ mod tests {
             plain_lyrics: Some("  Lirik biasa  ".into()),
         }));
         assert_eq!(state, LyricsState::Plain("Lirik biasa".into()));
+    }
+
+    #[test]
+    fn parse_lrc_keeps_bracketed_text_bom_and_rejects_overflow() {
+        let raw = "\u{FEFF}[00:05.00]Pertama\n[00:15.00][Chorus] Halo\n[99999999999999999999:00.00]Overflow\n[ar:Artis]\n";
+        let lines = parse_lrc(raw);
+        assert_eq!(
+            lines,
+            vec![
+                LyricLine {
+                    time_ms: 5_000,
+                    text: "Pertama".into(),
+                },
+                LyricLine {
+                    time_ms: 15_000,
+                    text: "[Chorus] Halo".into(),
+                },
+            ]
+        );
     }
 }

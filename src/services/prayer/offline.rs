@@ -12,6 +12,16 @@ pub fn calculate_kemenag_schedule(
     lon_deg: f64,
     tz_hours: i32,
 ) -> DailyPrayerSchedule {
+    let lat_deg = if lat_deg.is_finite() {
+        lat_deg.clamp(-66.0, 66.0)
+    } else {
+        -6.2088
+    };
+    let lon_deg = if lon_deg.is_finite() {
+        lon_deg.clamp(-180.0, 180.0)
+    } else {
+        106.8456
+    };
     let jd = julian_day(date.year(), date.month(), date.day());
     let d = jd - 2_451_545.0;
 
@@ -69,18 +79,18 @@ fn julian_day(year: i32, month: u32, day: u32) -> f64 {
 fn hour_angle_hours(lat_deg: f64, decl_deg: f64, alt_deg: f64) -> f64 {
     let num = sin_deg(alt_deg) - sin_deg(lat_deg) * sin_deg(decl_deg);
     let den = cos_deg(lat_deg) * cos_deg(decl_deg);
+    if den.abs() < 1e-9 {
+        return 0.0;
+    }
     let cos_h = (num / den).clamp(-1.0, 1.0);
     acos_deg(cos_h) / 15.0
 }
 
-fn normalize_hours_signed(mut h: f64) -> f64 {
-    while h > 12.0 {
-        h -= 24.0;
+fn normalize_hours_signed(h: f64) -> f64 {
+    if !h.is_finite() {
+        return 0.0;
     }
-    while h < -12.0 {
-        h += 24.0;
-    }
-    h
+    (h + 12.0).rem_euclid(24.0) - 12.0
 }
 
 fn hours_to_time_ihtiyat(hours: f64, ihtiyat_minutes: f64) -> NaiveTime {
@@ -148,5 +158,19 @@ mod tests {
             assert!((1135..=1175).contains(&isya), "isya={isya} on {date}");
             assert!(subuh < dzuhur && dzuhur < ashar && ashar < maghrib && maghrib < isya);
         }
+    }
+
+    #[test]
+    fn non_finite_polar_and_eastern_tz_terminate_cleanly() {
+        let d = NaiveDate::from_ymd_opt(2026, 6, 21).unwrap();
+        let inf = calculate_kemenag_schedule(d, f64::INFINITY, f64::NEG_INFINITY, 7);
+        let nan = calculate_kemenag_schedule(d, f64::NAN, f64::NAN, 7);
+        let pole = calculate_kemenag_schedule(d, 90.0, 0.0, 0);
+        let wita = calculate_kemenag_schedule(d, -8.65, 115.22, 8);
+        let wit = calculate_kemenag_schedule(d, -2.53, 140.72, 9);
+        assert_eq!(inf.times, nan.times);
+        assert!(pole.time_of(PrayerName::Dzuhur) < NaiveTime::from_hms_opt(23, 59, 0).unwrap());
+        assert!(wita.time_of(PrayerName::Subuh) < wita.time_of(PrayerName::Maghrib));
+        assert!(wit.time_of(PrayerName::Subuh) < wit.time_of(PrayerName::Maghrib));
     }
 }
