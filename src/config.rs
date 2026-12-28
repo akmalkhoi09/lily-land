@@ -27,10 +27,25 @@ impl Default for AppConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum IslandStyle {
+    DynamicPill,
+    FlushNotch,
+}
+
+impl Default for IslandStyle {
+    fn default() -> Self {
+        Self::DynamicPill
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct IslandConfig {
     pub enabled: bool,
+    pub style: IslandStyle,
+    pub show_date_in_standby: bool,
     pub top_offset_px: i32,
     pub hover_delay_ms: u64,
     pub hide_in_fullscreen: bool,
@@ -42,6 +57,8 @@ impl Default for IslandConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            style: IslandStyle::DynamicPill,
+            show_date_in_standby: false,
             top_offset_px: 6,
             hover_delay_ms: 200,
             hide_in_fullscreen: true,
@@ -239,7 +256,7 @@ pub fn sync_windows_autostart(enabled: bool, exe_path: &Path) -> Result<(), Stri
         }
 
         let res = if enabled {
-            let quoted = format!("\"{}\"", exe_path.to_string_lossy());
+            let quoted = format!("\"{}\" --minimized", exe_path.to_string_lossy());
             let data = to_wide(&quoted);
             let bytes = std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * 2);
             RegSetValueExW(hkey, PCWSTR(value_name.as_ptr()), 0, REG_SZ, Some(bytes))
@@ -337,6 +354,20 @@ mod tests {
         let (loaded, warn) = AppConfig::load_or_create(&path);
         assert!(warn.is_some());
         assert_eq!(loaded, AppConfig::default());
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn flush_notch_and_standby_date_round_trip() {
+        let path = temp_config_path("style");
+        let mut cfg = AppConfig::default();
+        cfg.island.style = IslandStyle::FlushNotch;
+        cfg.island.show_date_in_standby = true;
+        cfg.save(&path).expect("save should succeed");
+        let (loaded, warn) = AppConfig::load_or_create(&path);
+        assert!(warn.is_none());
+        assert_eq!(loaded.island.style, IslandStyle::FlushNotch);
+        assert!(loaded.island.show_date_in_standby);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

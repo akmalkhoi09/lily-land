@@ -34,9 +34,13 @@ pub struct PillGeometry {
 
 impl PillGeometry {
     pub fn for_mode(mode: IslandMode) -> Self {
+        Self::for_mode_and_config(mode, false)
+    }
+
+    pub fn for_mode_and_config(mode: IslandMode, show_date_in_standby: bool) -> Self {
         match mode {
             IslandMode::Standby => Self {
-                width: 112.0,
+                width: if show_date_in_standby { 186.0 } else { 112.0 },
                 height: 30.0,
                 corner_radius: 15.0,
             },
@@ -250,7 +254,7 @@ impl IslandState {
     pub fn sync_targets(&mut self, now_dt: NaiveDateTime, now: Instant) -> bool {
         let new_visible = self.is_visible(now);
         let new_mode = self.target_mode(now_dt, now);
-        let geom = PillGeometry::for_mode(new_mode);
+        let geom = PillGeometry::for_mode_and_config(new_mode, self.config.island.show_date_in_standby);
         let changed = new_visible != self.visible || new_mode != self.current_mode;
         self.visible = new_visible;
         self.current_mode = new_mode;
@@ -501,5 +505,11 @@ mod tests {
         state.collapse();
         assert!(!state.expanded);
         assert_eq!(state.focused_control_index, None);
+    }
+
+    #[test]
+    fn standby_width_expands_when_date_enabled() {
+        assert_eq!(PillGeometry::for_mode_and_config(IslandMode::Standby, false).width, 112.0);
+        assert_eq!(PillGeometry::for_mode_and_config(IslandMode::Standby, true).width, 186.0);
     }
 }

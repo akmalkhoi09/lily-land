@@ -61,3 +61,26 @@ All ratios are computed against the stated background color. Text pairings meet 
 - Name: **Lily-Land**
 - Language: concise Bahasa Indonesia UI copy for user-facing labels.
 - No emoji in UI text, no em dashes, and no marketing buzzwords.
+
+## Dashboard (On-Demand Control Window)
+
+Design Read: Windows 11 desktop control surface for daily personal configuration, warm alabaster editorial utility style, dial `ENERGY 1 / RHYTHM 2 / MOTION 1`.
+
+| Role | Token | Hex | Against | Purpose (R-31) |
+|---|---|---|---|---|
+| Canvas | `DASH_BG` | `#F7F6F2` | window | Calm warm paper base that separates cleanly from dark wallpapers without harsh pure white glare |
+| Navigation rail | `DASH_SIDEBAR` | `#EFEEE9` | `#F7F6F2` | Gentle tonal step distinguishing persistent navigation from active page content |
+| Card surface | `DASH_CARD` | `#FFFFFF` | `#F7F6F2` | Elevates grouped toggles and style previews using crisp 1px borders instead of heavy shadows |
+| Hairline divider | `DASH_BORDER` | `#E2E0D8` | `#FFFFFF` | Separates sibling toggle rows inside one grouped card |
+| Control border | `DASH_CONTROL_BORDER` | `#87847B` | `#FFFFFF` | Meets WCAG 1.4.11 (`>= 3.0:1`) on inactive toggle tracks and text input frames |
+| Primary ink | `DASH_INK` | `#141413` | `#F7F6F2` | Headings, active switches, selected style border, and primary action button fill |
+| Text on dark | `DASH_INK_ON_DARK` | `#FAF9F6` | `#141413` | Label inside the primary `Buka Island` button |
+| Secondary ink | `DASH_INK_SECONDARY` | `#52504A` | `#FFFFFF` | Row descriptions and inactive sidebar items |
+| Muted metadata | `DASH_INK_MUTED` | `#636059` | `#EFEEE9` | Version stamp and prayer schedule source tag |
+| Active status / focus | `DASH_ACCENT_EMERALD` | `#0F766E` | `#FFFFFF` | Next prayer highlight, active status dot, and 2px keyboard focus ring |
+| Warning banner | `DASH_WARN_BG` / `DASH_WARN_TEXT` | `#FEF3C7` / `#92400E` | pair | Actionable notice when Sparse Package notification permission is missing |
+| Error text | `DASH_ERROR_TEXT` | `#B91C1C` | `#FFFFFF` | Network or config validation errors |
+
+- Rendering: Direct2D `ID2D1HwndRenderTarget` with DirectWrite `Segoe UI Variable`, blended native Windows 11 titlebar via `DwmSetWindowAttribute`, and embedded Win32 `EDIT` controls solely for text typing.
+- Zero idle overhead: when closed (`WM_CLOSE` / `Esc`), GPU render target and child controls are destroyed immediately. Auto-start passes `--minimized` so boot stays quiet in tray.
+- No fake tabs or promotional items: every sidebar entry maps directly to a working Phase 1 feature (`Dynamic Island`, `Musik & Lirik`, `Jadwal Sholat`, `Notifikasi`, `Panduan`).

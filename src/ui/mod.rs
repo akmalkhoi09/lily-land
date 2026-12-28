@@ -1,9 +1,9 @@
+pub mod dashboard;
 pub mod dcomp;
 pub mod renderer;
-pub mod settings;
 pub mod tray;
 
-use crate::config::{config_path, AppConfig};
+use crate::config::{config_path, AppConfig, IslandStyle};
 use crate::events::{AppEvent, ExpandedTab, MediaCommand, NotificationCommand, UiAction};
 use crate::services::lyrics::{LyricsRequest, LyricsService, LyricsState};
 use crate::services::notifications::NotificationService;
@@ -33,10 +33,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN,
     SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
     WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WM_APP,
 };
+
+pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 20;
 
 const HOTKEY_TOGGLE_ID: i32 = 1;
 const TIMER_ANIM: usize = 1;
@@ -176,6 +178,7 @@ impl AppController {
         self.dcomp.begin_draw();
         let out = self.renderer.render(
             &self.dcomp.d2d_ctx,
+            &self.dcomp.d2d_factory,
             &self.dcomp.dwrite_factory,
             self.dcomp.width as f32,
             &self.state,
@@ -206,7 +209,11 @@ impl AppController {
         self.smtc_svc.update_ignored_apps(cfg.media.ignored_apps.clone());
         self.notif_svc.update_ignored_apps(cfg.notifications.ignored_apps.clone());
 
-        let top_offset = cfg.island.top_offset_px;
+        let top_offset = if cfg.island.style == IslandStyle::FlushNotch {
+            0
+        } else {
+            cfg.island.top_offset_px
+        };
         self.state.config = cfg;
         self.state.config_warning = warn;
 
@@ -266,16 +273,29 @@ impl AppController {
                 self.notif_svc.send(NotificationCommand::Dismiss(id));
             }
             UiAction::OpenSettings => {
-                settings::open_settings_window(
-                    self.state.config.clone(),
-                    &self.state.notification_access,
-                    self.app_tx.clone(),
-                );
+                dashboard::open_dashboard(self.make_dashboard_snapshot(), self.app_tx.clone());
             }
         }
         let now_dt = Local::now().naive_local();
         self.state.sync_targets(now_dt, Instant::now());
         self.render_now();
+        self.push_dashboard_snapshot();
+    }
+
+    fn make_dashboard_snapshot(&self) -> dashboard::DashboardSnapshot {
+        dashboard::DashboardSnapshot {
+            config: self.state.config.clone(),
+            media: self.state.media.clone(),
+            prayer: self.state.prayer.clone(),
+            notification_access: self.state.notification_access.clone(),
+            island_expanded: self.state.expanded,
+        }
+    }
+
+    fn push_dashboard_snapshot(&self) {
+        if dashboard::active_dashboard_hwnd().is_some() {
+            dashboard::refresh_snapshot(self.make_dashboard_snapshot());
+        }
     }
 
     fn drain_events(&mut self) {
@@ -359,6 +379,9 @@ impl AppController {
                     }
                     dirty = true;
                 }
+                AppEvent::ToggleIslandExpand => {
+                    self.dispatch_action(UiAction::ToggleExpand);
+                }
             }
         }
 
@@ -373,12 +396,16 @@ impl AppController {
         if dirty || self.needs_anim_timer() {
             self.render_now();
         }
+        if dirty {
+            self.push_dashboard_snapshot();
+        }
     }
 }
 
 pub fn run_app(
     config: AppConfig,
     config_warning: Option<String>,
+    open_dashboard_on_start: bool,
     app_tx: Sender<AppEvent>,
     app_rx: Receiver<AppEvent>,
     lyrics_svc: LyricsService,
@@ -403,7 +430,11 @@ pub fn run_app(
 
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let x = (sw - MAX_WINDOW_WIDTH) / 2;
-    let y = config.island.top_offset_px;
+    let y = if config.island.style == IslandStyle::FlushNotch {
+        0
+    } else {
+        config.island.top_offset_px
+    };
     let title = wide("Lily-Land");
 
     let hwnd = unsafe {
@@ -475,13 +506,16 @@ pub fn run_app(
     APP_CTX.with(|cell| {
         if let Some(c) = cell.borrow_mut().as_mut() {
             c.render_now();
+            if open_dashboard_on_start {
+                dashboard::open_dashboard(c.make_dashboard_snapshot(), c.app_tx.clone());
+            }
         }
     });
 
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            if settings::handle_settings_dialog_message(&msg) {
+            if dashboard::is_dashboard_message(&msg) {
                 continue;
             }
             let _ = TranslateMessage(&msg);
@@ -578,7 +612,11 @@ unsafe extern "system" fn island_wnd_proc(
                             let _ = TrackMouseEvent(&mut tme);
                             ctrl.hover_tracking = true;
                         }
-                        if !ctrl.hover_timer_armed && !ctrl.state.expanded && !ctrl.state.hover_active {
+                        if !ctrl.hover_timer_armed
+                            && !ctrl.state.expanded
+                            && !ctrl.state.hover_active
+                            && ctrl.state.config.island.hover_delay_ms > 0
+                        {
                             ctrl.hover_timer_armed = true;
                             let delay = ctrl.state.config.island.hover_delay_ms.max(50) as u32;
                             SetTimer(hwnd, TIMER_HOVER, delay, None);
@@ -644,6 +682,16 @@ unsafe extern "system" fn island_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_OPEN_DASHBOARD => {
+            APP_CTX.with(|cell| {
+                if let Ok(b) = cell.try_borrow() {
+                    if let Some(ctrl) = b.as_ref() {
+                        dashboard::open_dashboard(ctrl.make_dashboard_snapshot(), ctrl.app_tx.clone());
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_TRAYICON => {
             let ev = (lparam.0 as u32) & 0xFFFF;
             if ev == WM_RBUTTONUP {
@@ -656,6 +704,14 @@ unsafe extern "system" fn island_wnd_proc(
                         }
                     });
                 }
+            } else if ev == WM_LBUTTONDBLCLK {
+                APP_CTX.with(|cell| {
+                    if let Ok(b) = cell.try_borrow() {
+                        if let Some(ctrl) = b.as_ref() {
+                            dashboard::open_dashboard(ctrl.make_dashboard_snapshot(), ctrl.app_tx.clone());
+                        }
+                    }
+                });
             } else if ev == WM_LBUTTONDOWN {
                 APP_CTX.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {

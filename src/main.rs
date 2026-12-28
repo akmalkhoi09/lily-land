@@ -44,13 +44,33 @@ fn acquire_single_instance() -> Option<SingleInstance> {
     }
 }
 
+#[cfg(windows)]
+fn notify_existing_instance() {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW};
+
+    let cls: Vec<u16> = "LilyLandIsland\0".encode_utf16().collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null()) {
+            if !hwnd.0.is_null() {
+                let _ = PostMessageW(hwnd, ui::WM_OPEN_DASHBOARD, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
 fn main() {
     #[cfg(windows)]
     let _instance = match acquire_single_instance() {
         Some(guard) => guard,
-        None => return,
+        None => {
+            notify_existing_instance();
+            return;
+        }
     };
 
+    let minimized = std::env::args().any(|a| a == "--minimized");
     let cfg_path = config_path();
     let (cfg, warn) = AppConfig::load_or_create(&cfg_path);
     let cache_root = cache_dir();
@@ -62,5 +82,15 @@ fn main() {
     let smtc_svc = SmtcService::spawn(cfg.media.ignored_apps.clone(), app_tx.clone());
     let notif_svc = NotificationService::spawn(cfg.notifications.ignored_apps.clone(), app_tx.clone());
 
-    ui::run_app(cfg, warn, app_tx, app_rx, lyrics_svc, prayer_svc, smtc_svc, notif_svc);
+    ui::run_app(
+        cfg,
+        warn,
+        !minimized,
+        app_tx,
+        app_rx,
+        lyrics_svc,
+        prayer_svc,
+        smtc_svc,
+        notif_svc,
+    );
 }

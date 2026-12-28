@@ -13,16 +13,6 @@ pub enum NotificationAccessState {
     Unavailable(String),
 }
 
-impl NotificationAccessState {
-    pub fn short_label(&self) -> &'static str {
-        match self {
-            NotificationAccessState::Allowed => "Aktif",
-            NotificationAccessState::DeniedNeedsSparsePackage => "Perlu Sparse Package",
-            NotificationAccessState::Unavailable(_) => "Tidak tersedia",
-        }
-    }
-}
-
 pub struct NotificationService {
     cmd_tx: Sender<NotificationCommand>,
     ignored_apps: Arc<RwLock<Vec<String>>>,

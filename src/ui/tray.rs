@@ -44,7 +44,7 @@ impl TrayIcon {
         unsafe {
             let menu = CreatePopupMenu().ok()?;
             let expand = wide("Perluas Island (Win+Alt+I)");
-            let settings = wide("Pengaturan...");
+            let settings = wide("Buka Dashboard...");
             let reload = wide("Reload Konfigurasi");
             let quit = wide("Keluar");
 
@@ -95,7 +95,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn create_simple_tray_icon() -> HICON {
+pub fn create_simple_tray_icon() -> HICON {
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, DeleteObject,
     };

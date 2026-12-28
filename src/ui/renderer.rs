@@ -1,17 +1,21 @@
+use crate::config::IslandStyle;
 use crate::events::{AlbumArt, ExpandedTab, PlaybackStatus, UiAction};
 use crate::services::lyrics::{active_line_index, LyricsState};
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::{format_countdown, PrayerName};
 use crate::state::{IslandMode, IslandState, PrayerLoadState};
-use chrono::Local;
+use chrono::{Datelike, Local, Weekday};
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED,
+    D2D1_FIGURE_BEGIN_HOLLOW, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN, D2D1_PIXEL_FORMAT,
+    D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    ID2D1Bitmap, ID2D1DeviceContext, ID2D1RenderTarget, D2D1_BITMAP_PROPERTIES,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE, D2D1_ROUNDED_RECT,
+    ID2D1Bitmap, ID2D1DeviceContext, ID2D1Factory1, ID2D1RenderTarget, D2D1_ARC_SEGMENT,
+    D2D1_ARC_SIZE_SMALL, D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_ROUNDED_RECT, D2D1_SWEEP_DIRECTION_CLOCKWISE,
 };
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
@@ -205,6 +209,7 @@ impl IslandRenderer {
     pub fn render(
         &mut self,
         ctx: &ID2D1DeviceContext,
+        d2d_factory: &ID2D1Factory1,
         dw: &IDWriteFactory,
         win_w: f32,
         state: &IslandState,
@@ -213,12 +218,13 @@ impl IslandRenderer {
     ) -> RenderFrameOutput {
         let now_local = Local::now();
         let now_dt = now_local.naive_local();
+        let is_notch = state.config.island.style == IslandStyle::FlushNotch;
         let pill_w = state.width_spring.value.max(96.0).min(win_w - 8.0);
         let pill_h = state.height_spring.value.max(28.0);
         let radius = state.radius_spring.value.min(pill_h * 0.5).max(8.0);
 
         let left = (win_w - pill_w) * 0.5;
-        let top = 2.0;
+        let top = if is_notch { 0.0 } else { 2.0 };
         let pill_rect = D2D_RECT_F {
             left,
             top,
@@ -240,25 +246,32 @@ impl IslandRenderer {
             )
             .expect("solid brush");
 
-            // Outer obsidian pill.
-            let rr = D2D1_ROUNDED_RECT {
-                rect: pill_rect,
-                radiusX: radius,
-                radiusY: radius,
-            };
-            ctx.FillRoundedRectangle(&rr, &brush);
-
             let border_hex = if state.current_mode == IslandMode::PrayerAlert {
                 ACCENT_AMBER
             } else {
                 BORDER_HAIRLINE
             };
-            brush.SetColor(&color(border_hex, 1.0));
-            ctx.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+
+            if is_notch {
+                draw_flush_notch(ctx, d2d_factory, pill_rect, radius, &brush, border_hex);
+            } else {
+                let rr = D2D1_ROUNDED_RECT {
+                    rect: pill_rect,
+                    radiusX: radius,
+                    radiusY: radius,
+                };
+                ctx.FillRoundedRectangle(&rr, &brush);
+                brush.SetColor(&color(border_hex, 1.0));
+                ctx.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+            }
 
             match state.current_mode {
                 IslandMode::Standby => {
-                    let clock = now_local.format("%H:%M").to_string();
+                    let clock = if state.config.island.show_date_in_standby {
+                        format!("{}  {}", format_short_id_date(now_local), now_local.format("%H:%M"))
+                    } else {
+                        now_local.format("%H:%M").to_string()
+                    };
                     let live = state.has_live_indicator(now_dt);
                     if live {
                         brush.SetColor(&color(ACCENT_EMERALD, 1.0));
@@ -1315,6 +1328,105 @@ fn inset(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
 fn format_mmss(ms: u64) -> String {
     let total_secs = ms / 1000;
     format!("{}:{:02}", total_secs / 60, total_secs % 60)
+}
+
+fn format_short_id_date(dt: chrono::DateTime<Local>) -> String {
+    let day = match dt.weekday() {
+        Weekday::Mon => "Sen",
+        Weekday::Tue => "Sel",
+        Weekday::Wed => "Rab",
+        Weekday::Thu => "Kam",
+        Weekday::Fri => "Jum",
+        Weekday::Sat => "Sab",
+        Weekday::Sun => "Min",
+    };
+    let month = match dt.month() {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "Mei",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Agu",
+        9 => "Sep",
+        10 => "Okt",
+        11 => "Nov",
+        _ => "Des",
+    };
+    format!("{day}, {} {month}", dt.day())
+}
+
+unsafe fn draw_flush_notch(
+    ctx: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    rect: D2D_RECT_F,
+    radius: f32,
+    brush: &windows::Win32::Graphics::Direct2D::ID2D1SolidColorBrush,
+    border_hex: u32,
+) {
+    let r = radius
+        .min((rect.right - rect.left) * 0.5)
+        .min((rect.bottom - rect.top) * 0.85);
+    if let Ok(fill_geo) = factory.CreatePathGeometry() {
+        if let Ok(sink) = fill_geo.Open() {
+            sink.BeginFigure(
+                D2D_POINT_2F { x: rect.left, y: rect.top },
+                D2D1_FIGURE_BEGIN_FILLED,
+            );
+            sink.AddLine(D2D_POINT_2F { x: rect.right, y: rect.top });
+            sink.AddLine(D2D_POINT_2F { x: rect.right, y: rect.bottom - r });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: rect.right - r, y: rect.bottom },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(D2D_POINT_2F { x: rect.left + r, y: rect.bottom });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: rect.left, y: rect.bottom - r },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            if sink.Close().is_ok() {
+                ctx.FillGeometry(&fill_geo, brush, None);
+            }
+        }
+    }
+    if let Ok(stroke_geo) = factory.CreatePathGeometry() {
+        if let Ok(sink) = stroke_geo.Open() {
+            sink.BeginFigure(
+                D2D_POINT_2F { x: rect.right, y: rect.top },
+                D2D1_FIGURE_BEGIN_HOLLOW,
+            );
+            sink.AddLine(D2D_POINT_2F { x: rect.right, y: rect.bottom - r });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: rect.right - r, y: rect.bottom },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(D2D_POINT_2F { x: rect.left + r, y: rect.bottom });
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: D2D_POINT_2F { x: rect.left, y: rect.bottom - r },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: D2D1_ARC_SIZE_SMALL,
+            });
+            sink.AddLine(D2D_POINT_2F { x: rect.left, y: rect.top });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            if sink.Close().is_ok() {
+                brush.SetColor(&color(border_hex, 1.0));
+                ctx.DrawGeometry(&stroke_geo, brush, 1.0, None);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

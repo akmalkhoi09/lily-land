@@ -87,6 +87,7 @@ pub enum AppEvent {
     NotificationAccessChanged(NotificationAccessState),
     NotificationReceived(NotificationItem),
     FullscreenChanged(bool),
+    ToggleIslandExpand,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
