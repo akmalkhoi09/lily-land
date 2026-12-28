@@ -1,6 +1,7 @@
 pub mod dashboard;
 pub mod dcomp;
 pub mod dock;
+pub mod flyout;
 pub mod renderer;
 pub mod tray;
 
@@ -440,6 +441,7 @@ impl AppController {
             self.os_transparency,
             self.os_reduced_motion,
         );
+        flyout::update_theme(self.state.config.island.glass_effect, self.os_transparency);
         if disabled {
             self.state.collapse();
             if self.hover_timer_armed {
@@ -712,8 +714,12 @@ impl AppController {
                 }
                 AppEvent::ControlsUpdated(controls) => {
                     self.state.controls = controls.clone();
-                    dock::update_controls(controls);
+                    dock::update_controls(controls.clone());
+                    flyout::update_controls(controls);
                     dirty = true;
+                }
+                AppEvent::FlyoutDataUpdated(data) => {
+                    flyout::update_flyout_data(data);
                 }
                 AppEvent::NotificationAccessChanged(access) => {
                     self.state.notification_access = access;
@@ -926,6 +932,7 @@ pub fn run_app(
     let mut taskbar_guard = TaskbarGuard::new();
     taskbar_guard.sync(config.dock.enabled && config.dock.hide_windows_taskbar);
     let _ = dock::init_dock(config.clone(), os_transp, os_red_motion, app_tx.clone());
+    flyout::init_flyout(config.island.glass_effect, os_transp, app_tx.clone());
 
     let state = IslandState::new(config);
     let ctrl = Box::new(AppController {
@@ -1009,6 +1016,7 @@ pub fn run_app(
         let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
     }
 
+    flyout::shutdown_flyout();
     dock::shutdown_dock();
     APP_CTX.with(|cell| {
         cell.borrow_mut().take();
@@ -1540,6 +1548,7 @@ unsafe extern "system" fn island_wnd_proc(
                             ctrl.os_transparency,
                             ctrl.os_reduced_motion,
                         );
+                        flyout::update_theme(ctrl.state.config.island.glass_effect, ctrl.os_transparency);
                         ctrl.render_now();
                     }
                 }
@@ -1564,7 +1573,8 @@ unsafe extern "system" fn island_wnd_proc(
                     }
                 }
             });
-            dock::shutdown_dock();
+            flyout::shutdown_flyout();
+    dock::shutdown_dock();
             PostQuitMessage(0);
             return LRESULT(0);
         }

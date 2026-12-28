@@ -1,4 +1,5 @@
 use super::dcomp::DCompContext;
+use super::flyout::FlyoutKind;
 use super::renderer::{
     color, inset, ACCENT_AMBER, BORDER_GLASS_RIM, BORDER_GLASS_RIM_ALPHA,
     BORDER_GLASS_TOP_SHEEN_ALPHA, BORDER_HAIRLINE, SURFACE_BASE, SURFACE_ELEVATED,
@@ -75,6 +76,7 @@ const ACCENT_EMERALD: u32 = 0x34D399;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusPart {
     Wifi,
+    Bluetooth,
     Volume,
     Battery,
     Clock,
@@ -443,6 +445,10 @@ pub fn poll_edge_reveal() {
                         dw.render_now();
                     }
                 } else {
+                    if super::flyout::is_open() {
+                        dw.leave_hide_ticks = 0;
+                        return;
+                    }
                     let mut client = pt;
                     unsafe {
                         let _ = ScreenToClient(dw.hwnd, &mut client);
@@ -659,15 +665,21 @@ impl DockWindow {
         let has_bat = self.controls.battery_pct.is_some();
 
         let wifi_r = D2D_RECT_F {
-            left: rect.left + 10.0,
+            left: rect.left + 8.0,
             top: rect.top + 10.0,
-            right: rect.left + if has_bat { 38.0 } else { 40.0 },
+            right: rect.left + 34.0,
+            bottom: rect.bottom - 10.0,
+        };
+        let bt_r = D2D_RECT_F {
+            left: wifi_r.right + 2.0,
+            top: rect.top + 10.0,
+            right: wifi_r.right + 28.0,
             bottom: rect.bottom - 10.0,
         };
         let vol_r = D2D_RECT_F {
-            left: wifi_r.right + 2.0,
+            left: bt_r.right + 2.0,
             top: rect.top + 10.0,
-            right: wifi_r.right + if has_bat { 30.0 } else { 32.0 },
+            right: bt_r.right + 28.0,
             bottom: rect.bottom - 10.0,
         };
 
@@ -675,15 +687,16 @@ impl DockWindow {
         if let Some(hp) = self.hovered_status {
             let hr = match hp {
                 StatusPart::Wifi => Some(wifi_r),
+                StatusPart::Bluetooth => Some(bt_r),
                 StatusPart::Volume => Some(vol_r),
                 StatusPart::Battery => has_bat.then_some(D2D_RECT_F {
-                    left: vol_r.right + 2.0,
+                    left: vol_r.right + 3.0,
                     top: rect.top + 10.0,
-                    right: vol_r.right + 56.0,
+                    right: vol_r.right + 57.0,
                     bottom: rect.bottom - 10.0,
                 }),
                 StatusPart::Clock => Some(D2D_RECT_F {
-                    left: if has_bat { vol_r.right + 66.0 } else { vol_r.right + 12.0 },
+                    left: if has_bat { vol_r.right + 67.0 } else { vol_r.right + 12.0 },
                     top: rect.top + 10.0,
                     right: rect.right - 8.0,
                     bottom: rect.bottom - 10.0,
@@ -702,19 +715,31 @@ impl DockWindow {
             }
         }
 
-        // Wi-Fi vector icon.
-        let wifi_off = self.controls.wifi_label.eq_ignore_ascii_case("terputus");
+        // Wi-Fi SF-Symbol vector icon.
+        let wifi_off = !self.controls.wifi_enabled
+            || self.controls.wifi_label.eq_ignore_ascii_case("terputus")
+            || self.controls.wifi_label.eq_ignore_ascii_case("mati");
         draw_wifi_icon(
             ctx,
             factory,
             (wifi_r.left + wifi_r.right) * 0.5,
-            cy + 2.5,
+            cy + 3.0,
             wifi_off,
             brush,
         );
         hits.push((wifi_r, StatusPart::Wifi));
 
-        // Volume vector icon.
+        // Bluetooth SF-Symbol vector icon.
+        draw_bluetooth_icon(
+            ctx,
+            (bt_r.left + bt_r.right) * 0.5,
+            cy,
+            self.controls.bluetooth_enabled,
+            brush,
+        );
+        hits.push((bt_r, StatusPart::Bluetooth));
+
+        // Volume SF-Symbol vector icon (scaled wave count).
         let vol_muted = self.controls.muted || self.controls.volume_pct == 0;
         draw_volume_icon(
             ctx,
@@ -722,6 +747,7 @@ impl DockWindow {
             (vol_r.left + vol_r.right) * 0.5,
             cy,
             vol_muted,
+            self.controls.volume_pct,
             brush,
         );
         hits.push((vol_r, StatusPart::Volume));
@@ -729,14 +755,14 @@ impl DockWindow {
         // Optional Battery icon + percentage.
         let div_x = if let Some(pct) = self.controls.battery_pct {
             let bat_r = D2D_RECT_F {
-                left: vol_r.right + 2.0,
+                left: vol_r.right + 3.0,
                 top: rect.top + 10.0,
-                right: vol_r.right + 56.0,
+                right: vol_r.right + 57.0,
                 bottom: rect.bottom - 10.0,
             };
             draw_battery_icon(
                 ctx,
-                bat_r.left + 4.0,
+                bat_r.left + 3.0,
                 cy,
                 pct,
                 self.controls.battery_charging,
@@ -838,7 +864,20 @@ impl DockWindow {
 
     fn status_tooltip(&self, part: StatusPart) -> (String, D2D_RECT_F) {
         let text = match part {
-            StatusPart::Wifi => format!("Wi-Fi: {}", self.controls.wifi_label),
+            StatusPart::Wifi => {
+                if !self.controls.wifi_enabled {
+                    "Wi-Fi: Mati".to_string()
+                } else {
+                    format!("Wi-Fi: {}", self.controls.wifi_label)
+                }
+            }
+            StatusPart::Bluetooth => {
+                if self.controls.bluetooth_enabled {
+                    "Bluetooth: Aktif".to_string()
+                } else {
+                    "Bluetooth: Mati".to_string()
+                }
+            }
             StatusPart::Volume => {
                 if self.controls.muted || self.controls.volume_pct == 0 {
                     "Volume: Senyap".to_string()
@@ -992,13 +1031,27 @@ impl DockWindow {
                 );
             }
 
-            // Dock icons + running indicator (single dot vs multi-window dash).
+            // Dock icons (macOS squircle style) + running indicator (single dot vs multi-window dash).
             for (layout, item) in layouts.iter().zip(self.state.items.iter()) {
-                if let Some(Some(bmp)) = bitmaps.get(layout.index) {
+                if draw_macos_builtin_icon(ctx, &dcomp.d2d_factory, layout.icon_rect, &item.exe_key, &brush) {
+                    // Built-in macOS squircle icon drawn directly.
+                } else if let Some(Some(bmp)) = bitmaps.get(layout.index) {
+                    let sq_rad = layout.size * 0.225;
+                    let sq = D2D1_ROUNDED_RECT {
+                        rect: layout.icon_rect,
+                        radiusX: sq_rad,
+                        radiusY: sq_rad,
+                    };
+                    brush.SetColor(&color(SURFACE_ELEVATED, 0.82));
+                    ctx.FillRoundedRectangle(&sq, &brush);
+                    brush.SetColor(&color(BORDER_GLASS_RIM, 0.18));
+                    ctx.DrawRoundedRectangle(&sq, &brush, 1.0, None);
+                    let pad = layout.size * 0.12;
+                    let inner = inset(layout.icon_rect, pad, pad);
                     ID2D1RenderTarget::DrawBitmap(
                         ctx,
                         bmp,
-                        Some(&layout.icon_rect),
+                        Some(&inner),
                         1.0,
                         D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                         None,
@@ -1007,8 +1060,8 @@ impl DockWindow {
                     brush.SetColor(&color(SURFACE_ELEVATED, 0.95));
                     let sq = D2D1_ROUNDED_RECT {
                         rect: layout.icon_rect,
-                        radiusX: layout.size * 0.24,
-                        radiusY: layout.size * 0.24,
+                        radiusX: layout.size * 0.225,
+                        radiusY: layout.size * 0.225,
                     };
                     ctx.FillRoundedRectangle(&sq, &brush);
                     let letter = item
@@ -1221,6 +1274,94 @@ impl DockWindow {
     }
 }
 
+unsafe fn draw_macos_builtin_icon(
+    ctx: &ID2D1DeviceContext,
+    factory: &ID2D1Factory1,
+    rect: D2D_RECT_F,
+    exe_key: &str,
+    brush: &ID2D1SolidColorBrush,
+) -> bool {
+    let base = exe_key.rsplit(['\\', '/']).next().unwrap_or(exe_key);
+    let sz = rect.right - rect.left;
+    let rad = sz * 0.225;
+    let cx = (rect.left + rect.right) * 0.5;
+    let cy = (rect.top + rect.bottom) * 0.5;
+
+    match base {
+        "explorer.exe" => {
+            // macOS Finder squircle (dual-tone sky blue + crisp seam + smile).
+            let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
+            brush.SetColor(&color(0x0284C7, 1.0));
+            ctx.FillRoundedRectangle(&rr, brush);
+            let left_half = D2D_RECT_F { right: cx + 1.0, ..rect };
+            brush.SetColor(&color(0x38BDF8, 1.0));
+            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: left_half, radiusX: rad, radiusY: rad }, brush);
+            // Center vertical divider nose line.
+            brush.SetColor(&color(0x0B192C, 0.72));
+            ctx.DrawLine(D2D_POINT_2F { x: cx + 0.5, y: rect.top + sz * 0.22 }, D2D_POINT_2F { x: cx - 1.5, y: cy + sz * 0.08 }, brush, 1.8, None);
+            ctx.DrawLine(D2D_POINT_2F { x: cx - 1.5, y: cy + sz * 0.08 }, D2D_POINT_2F { x: cx + 2.5, y: cy + sz * 0.08 }, brush, 1.8, None);
+            // Eyes.
+            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx - sz * 0.20, top: rect.top + sz * 0.30, right: cx - sz * 0.13, bottom: rect.top + sz * 0.44 }, radiusX: 1.5, radiusY: 1.5 }, brush);
+            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: cx + sz * 0.13, top: rect.top + sz * 0.30, right: cx + sz * 0.20, bottom: rect.top + sz * 0.44 }, radiusX: 1.5, radiusY: 1.5 }, brush);
+            // Smile arc.
+            if let Ok(geo) = factory.CreatePathGeometry() {
+                if let Ok(sink) = geo.Open() {
+                    sink.BeginFigure(D2D_POINT_2F { x: cx - sz * 0.22, y: cy + sz * 0.16 }, D2D1_FIGURE_BEGIN_HOLLOW);
+                    sink.AddArc(&D2D1_ARC_SEGMENT {
+                        point: D2D_POINT_2F { x: cx + sz * 0.22, y: cy + sz * 0.16 },
+                        size: D2D_SIZE_F { width: sz * 0.28, height: sz * 0.24 },
+                        rotationAngle: 0.0,
+                        sweepDirection: windows::Win32::Graphics::Direct2D::D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE,
+                        arcSize: D2D1_ARC_SIZE_SMALL,
+                    });
+                    sink.EndFigure(D2D1_FIGURE_END_OPEN);
+                    if sink.Close().is_ok() {
+                        ctx.DrawGeometry(&geo, brush, 2.0, None);
+                    }
+                }
+            }
+            brush.SetColor(&color(BORDER_GLASS_RIM, 0.28));
+            ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            true
+        }
+        "wt.exe" | "windowsterminal.exe" | "cmd.exe" | "powershell.exe" | "pwsh.exe" => {
+            // macOS Terminal dark graphite squircle with emerald '>' and white '_'.
+            let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
+            brush.SetColor(&color(0x1A1B20, 1.0));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&color(0xC6C6D0, 0.55));
+            ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: inset(rect, 1.0, 1.0), radiusX: rad - 1.0, radiusY: rad - 1.0 }, brush, 1.8, None);
+            let s = sz / 44.0;
+            brush.SetColor(&color(ACCENT_EMERALD, 1.0));
+            ctx.DrawLine(D2D_POINT_2F { x: rect.left + 10.0 * s, y: rect.top + 14.0 * s }, D2D_POINT_2F { x: rect.left + 18.0 * s, y: rect.top + 20.0 * s }, brush, 2.6 * s, None);
+            ctx.DrawLine(D2D_POINT_2F { x: rect.left + 18.0 * s, y: rect.top + 20.0 * s }, D2D_POINT_2F { x: rect.left + 10.0 * s, y: rect.top + 26.0 * s }, brush, 2.6 * s, None);
+            brush.SetColor(&color(TEXT_PRIMARY, 1.0));
+            ctx.DrawLine(D2D_POINT_2F { x: rect.left + 20.0 * s, y: rect.top + 27.5 * s }, D2D_POINT_2F { x: rect.left + 30.0 * s, y: rect.top + 27.5 * s }, brush, 2.4 * s, None);
+            true
+        }
+        "notepad.exe" => {
+            // macOS Notes squircle (amber top header + crisp ruled white sheet).
+            let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
+            brush.SetColor(&color(0xF8FAFC, 1.0));
+            ctx.FillRoundedRectangle(&rr, brush);
+            let hdr_h = sz * 0.28;
+            brush.SetColor(&color(0xFACC15, 1.0));
+            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { bottom: rect.top + hdr_h + rad * 0.3, ..rect }, radiusX: rad, radiusY: rad }, brush);
+            brush.SetColor(&color(0xF8FAFC, 1.0));
+            ctx.FillRectangle(&D2D_RECT_F { top: rect.top + hdr_h, bottom: rect.top + hdr_h + rad * 0.4, ..rect }, brush);
+            brush.SetColor(&color(0xCBD5E1, 0.9));
+            for i in 0..3 {
+                let ly = rect.top + hdr_h + sz * (0.18 + i as f32 * 0.17);
+                ctx.DrawLine(D2D_POINT_2F { x: rect.left + sz * 0.14, y: ly }, D2D_POINT_2F { x: rect.right - sz * 0.14, y: ly }, brush, 1.2, None);
+            }
+            brush.SetColor(&color(BORDER_GLASS_RIM, 0.22));
+            ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            true
+        }
+        _ => false,
+    }
+}
+
 unsafe fn draw_wifi_icon(
     ctx: &ID2D1DeviceContext,
     factory: &ID2D1Factory1,
@@ -1230,19 +1371,19 @@ unsafe fn draw_wifi_icon(
     brush: &ID2D1SolidColorBrush,
 ) {
     let hex = if off { TEXT_MUTED } else { TEXT_PRIMARY };
-    let alpha = if off { 0.55 } else { 0.95 };
+    let alpha = if off { 0.50 } else { 0.95 };
     brush.SetColor(&color(hex, alpha));
     ctx.FillEllipse(
         &D2D1_ELLIPSE {
             point: D2D_POINT_2F { x: cx, y: cy + 3.0 },
-            radiusX: 1.5,
-            radiusY: 1.5,
+            radiusX: 1.4,
+            radiusY: 1.4,
         },
         brush,
     );
-    for r in [4.2f32, 7.6f32] {
-        let dx = r * 0.72;
-        let dy = r * 0.69;
+    for r in [3.8f32, 6.8f32, 9.8f32] {
+        let dx = r * 0.68;
+        let dy = r * 0.73;
         if let Ok(geo) = factory.CreatePathGeometry() {
             if let Ok(sink) = geo.Open() {
                 sink.BeginFigure(
@@ -1267,7 +1408,7 @@ unsafe fn draw_wifi_icon(
                 });
                 sink.EndFigure(D2D1_FIGURE_END_OPEN);
                 if sink.Close().is_ok() {
-                    ctx.DrawGeometry(&geo, brush, 1.5, None);
+                    ctx.DrawGeometry(&geo, brush, 1.35, None);
                 }
             }
         }
@@ -1276,18 +1417,35 @@ unsafe fn draw_wifi_icon(
         brush.SetColor(&color(TEXT_ERROR, 1.0));
         ctx.DrawLine(
             D2D_POINT_2F {
-                x: cx - 6.0,
-                y: cy - 6.5,
+                x: cx - 6.5,
+                y: cy - 7.5,
             },
             D2D_POINT_2F {
-                x: cx + 6.0,
+                x: cx + 6.5,
                 y: cy + 4.5,
             },
             brush,
-            1.6,
+            1.5,
             None,
         );
     }
+}
+
+unsafe fn draw_bluetooth_icon(
+    ctx: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    enabled: bool,
+    brush: &ID2D1SolidColorBrush,
+) {
+    let hex = if enabled { TEXT_PRIMARY } else { TEXT_MUTED };
+    let alpha = if enabled { 0.95 } else { 0.42 };
+    brush.SetColor(&color(hex, alpha));
+    ctx.DrawLine(D2D_POINT_2F { x: cx, y: cy - 6.8 }, D2D_POINT_2F { x: cx, y: cy + 6.8 }, brush, 1.4, None);
+    ctx.DrawLine(D2D_POINT_2F { x: cx, y: cy - 6.8 }, D2D_POINT_2F { x: cx + 4.2, y: cy - 3.2 }, brush, 1.4, None);
+    ctx.DrawLine(D2D_POINT_2F { x: cx + 4.2, y: cy - 3.2 }, D2D_POINT_2F { x: cx - 3.8, y: cy + 3.2 }, brush, 1.4, None);
+    ctx.DrawLine(D2D_POINT_2F { x: cx, y: cy + 6.8 }, D2D_POINT_2F { x: cx + 4.2, y: cy + 3.2 }, brush, 1.4, None);
+    ctx.DrawLine(D2D_POINT_2F { x: cx + 4.2, y: cy + 3.2 }, D2D_POINT_2F { x: cx - 3.8, y: cy - 3.2 }, brush, 1.4, None);
 }
 
 unsafe fn draw_volume_icon(
@@ -1296,6 +1454,7 @@ unsafe fn draw_volume_icon(
     cx: f32,
     cy: f32,
     muted: bool,
+    volume_pct: u8,
     brush: &ID2D1SolidColorBrush,
 ) {
     let hex = if muted { TEXT_MUTED } else { TEXT_PRIMARY };
@@ -1304,29 +1463,29 @@ unsafe fn draw_volume_icon(
         if let Ok(sink) = geo.Open() {
             sink.BeginFigure(
                 D2D_POINT_2F {
-                    x: cx - 6.5,
+                    x: cx - 7.0,
                     y: cy - 2.3,
                 },
                 D2D1_FIGURE_BEGIN_FILLED,
             );
             sink.AddLine(D2D_POINT_2F {
-                x: cx - 3.6,
+                x: cx - 4.0,
                 y: cy - 2.3,
             });
             sink.AddLine(D2D_POINT_2F {
-                x: cx - 0.5,
+                x: cx - 0.9,
                 y: cy - 5.2,
             });
             sink.AddLine(D2D_POINT_2F {
-                x: cx - 0.5,
+                x: cx - 0.9,
                 y: cy + 5.2,
             });
             sink.AddLine(D2D_POINT_2F {
-                x: cx - 3.6,
+                x: cx - 4.0,
                 y: cy + 2.3,
             });
             sink.AddLine(D2D_POINT_2F {
-                x: cx - 6.5,
+                x: cx - 7.0,
                 y: cy + 2.3,
             });
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
@@ -1339,45 +1498,52 @@ unsafe fn draw_volume_icon(
         brush.SetColor(&color(TEXT_ERROR, 1.0));
         ctx.DrawLine(
             D2D_POINT_2F {
-                x: cx + 1.8,
+                x: cx + 1.5,
                 y: cy - 2.8,
             },
             D2D_POINT_2F {
-                x: cx + 6.4,
+                x: cx + 6.2,
                 y: cy + 2.8,
             },
             brush,
-            1.6,
+            1.5,
             None,
         );
         ctx.DrawLine(
             D2D_POINT_2F {
-                x: cx + 6.4,
+                x: cx + 6.2,
                 y: cy - 2.8,
             },
             D2D_POINT_2F {
-                x: cx + 1.8,
+                x: cx + 1.5,
                 y: cy + 2.8,
             },
             brush,
-            1.6,
+            1.5,
             None,
         );
     } else {
-        for r in [3.2f32, 6.0f32] {
+        let wave_count = if volume_pct > 66 {
+            3
+        } else if volume_pct > 33 {
+            2
+        } else {
+            1
+        };
+        for (i, r) in [2.8f32, 5.2f32, 7.6f32].into_iter().take(wave_count).enumerate() {
             if let Ok(geo) = factory.CreatePathGeometry() {
                 if let Ok(sink) = geo.Open() {
                     let dy = r * 0.68;
                     sink.BeginFigure(
                         D2D_POINT_2F {
-                            x: cx + 0.8 + r * 0.45,
+                            x: cx + 0.5 + i as f32 * 0.6 + r * 0.45,
                             y: cy - dy,
                         },
                         D2D1_FIGURE_BEGIN_HOLLOW,
                     );
                     sink.AddArc(&D2D1_ARC_SEGMENT {
                         point: D2D_POINT_2F {
-                            x: cx + 0.8 + r * 0.45,
+                            x: cx + 0.5 + i as f32 * 0.6 + r * 0.45,
                             y: cy + dy,
                         },
                         size: D2D_SIZE_F {
@@ -1390,7 +1556,7 @@ unsafe fn draw_volume_icon(
                     });
                     sink.EndFigure(D2D1_FIGURE_END_OPEN);
                     if sink.Close().is_ok() {
-                        ctx.DrawGeometry(&geo, brush, 1.4, None);
+                        ctx.DrawGeometry(&geo, brush, 1.3, None);
                     }
                 }
             }
@@ -1408,9 +1574,9 @@ unsafe fn draw_battery_icon(
 ) {
     let body = D2D_RECT_F {
         left,
-        top: cy - 5.0,
-        right: left + 18.0,
-        bottom: cy + 5.0,
+        top: cy - 5.5,
+        right: left + 19.5,
+        bottom: cy + 5.5,
     };
     let fill_hex = if charging {
         ACCENT_EMERALD
@@ -1423,8 +1589,8 @@ unsafe fn draw_battery_icon(
     ctx.DrawRoundedRectangle(
         &D2D1_ROUNDED_RECT {
             rect: body,
-            radiusX: 2.2,
-            radiusY: 2.2,
+            radiusX: 2.8,
+            radiusY: 2.8,
         },
         brush,
         1.2,
@@ -1434,17 +1600,17 @@ unsafe fn draw_battery_icon(
         &D2D1_ROUNDED_RECT {
             rect: D2D_RECT_F {
                 left: body.right + 1.0,
-                top: cy - 2.2,
+                top: cy - 2.3,
                 right: body.right + 2.8,
-                bottom: cy + 2.2,
+                bottom: cy + 2.3,
             },
             radiusX: 1.0,
             radiusY: 1.0,
         },
         brush,
     );
-    let inner_max_w = 14.0f32;
-    let fill_w = (inner_max_w * (pct.min(100) as f32 / 100.0)).max(if pct > 0 { 1.5 } else { 0.0 });
+    let inner_max_w = 15.5f32;
+    let fill_w = (inner_max_w * (pct.min(100) as f32 / 100.0)).max(if pct > 0 { 1.8 } else { 0.0 });
     if fill_w > 0.0 {
         brush.SetColor(&color(fill_hex, 0.96));
         ctx.FillRoundedRectangle(
@@ -1455,11 +1621,18 @@ unsafe fn draw_battery_icon(
                     right: body.left + 2.0 + fill_w,
                     bottom: body.bottom - 2.0,
                 },
-                radiusX: 1.2,
-                radiusY: 1.2,
+                radiusX: 1.5,
+                radiusY: 1.5,
             },
             brush,
         );
+    }
+    if charging {
+        let bx = (body.left + body.right) * 0.5;
+        brush.SetColor(&color(SURFACE_BASE, 0.95));
+        ctx.DrawLine(D2D_POINT_2F { x: bx + 0.8, y: cy - 3.6 }, D2D_POINT_2F { x: bx - 1.6, y: cy + 0.2 }, brush, 1.35, None);
+        ctx.DrawLine(D2D_POINT_2F { x: bx - 1.6, y: cy + 0.2 }, D2D_POINT_2F { x: bx + 1.4, y: cy + 0.2 }, brush, 1.35, None);
+        ctx.DrawLine(D2D_POINT_2F { x: bx + 1.4, y: cy + 0.2 }, D2D_POINT_2F { x: bx - 0.8, y: cy + 3.6 }, brush, 1.35, None);
     }
 }
 
@@ -1488,6 +1661,11 @@ enum LeftClickPlan {
         scale: f32,
     },
     StatusOpenTab(ExpandedTab),
+    StatusFlyout {
+        kind: FlyoutKind,
+        anchor_x_screen: i32,
+        dock_top_screen: i32,
+    },
     StatusCmd(ControlCommand),
     None,
 }
@@ -1500,7 +1678,7 @@ enum RightClickPlan {
         windows: Vec<AppWindow>,
         fg_hwnd: Option<isize>,
     },
-    StatusWifiSettings,
+    StatusCmd(ControlCommand),
     BarMenu,
 }
 
@@ -1824,9 +2002,33 @@ unsafe extern "system" fn dock_wnd_proc(
                         }
                     }
                 } else if let Some(sp) = hit_status_part(&dw.status_hits, lx, ly) {
+                    let slot_rect = dw
+                        .status_hits
+                        .iter()
+                        .find(|(_, p)| *p == sp)
+                        .map(|(r, _)| *r)
+                        .unwrap_or(dw.last_status_rect);
+                    let mut anchor = POINT {
+                        x: (((slot_rect.left + slot_rect.right) * 0.5) * dw.scale).round() as i32,
+                        y: (dw.last_status_rect.top * dw.scale).round() as i32,
+                    };
+                    let _ = ClientToScreen(hwnd, &mut anchor);
                     let plan = match sp {
-                        StatusPart::Wifi => LeftClickPlan::StatusOpenTab(ExpandedTab::Controls),
-                        StatusPart::Volume => LeftClickPlan::StatusCmd(ControlCommand::ToggleMute),
+                        StatusPart::Wifi => LeftClickPlan::StatusFlyout {
+                            kind: FlyoutKind::Wifi,
+                            anchor_x_screen: anchor.x,
+                            dock_top_screen: anchor.y,
+                        },
+                        StatusPart::Bluetooth => LeftClickPlan::StatusFlyout {
+                            kind: FlyoutKind::Bluetooth,
+                            anchor_x_screen: anchor.x,
+                            dock_top_screen: anchor.y,
+                        },
+                        StatusPart::Volume => LeftClickPlan::StatusFlyout {
+                            kind: FlyoutKind::Volume,
+                            anchor_x_screen: anchor.x,
+                            dock_top_screen: anchor.y,
+                        },
                         StatusPart::Battery => LeftClickPlan::StatusCmd(ControlCommand::OpenPower),
                         StatusPart::Clock => LeftClickPlan::StatusOpenTab(ExpandedTab::Calendar),
                     };
@@ -1860,6 +2062,13 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(tx) = app_tx {
                         let _ = tx.send(AppEvent::OpenIslandTab(tab));
                     }
+                }
+                LeftClickPlan::StatusFlyout {
+                    kind,
+                    anchor_x_screen,
+                    dock_top_screen,
+                } => {
+                    super::flyout::toggle_flyout(kind, anchor_x_screen, dock_top_screen);
                 }
                 LeftClickPlan::StatusCmd(cmd) => {
                     if let Some(tx) = app_tx {
@@ -1895,8 +2104,16 @@ unsafe extern "system" fn dock_wnd_proc(
                             Some(dw.app_tx.clone()),
                         );
                     }
-                } else if hit_status_part(&dw.status_hits, lx, ly) == Some(StatusPart::Wifi) {
-                    return (RightClickPlan::StatusWifiSettings, Some(dw.app_tx.clone()));
+                } else if let Some(sp) = hit_status_part(&dw.status_hits, lx, ly) {
+                    let cmd = match sp {
+                        StatusPart::Wifi => Some(ControlCommand::OpenWifi),
+                        StatusPart::Bluetooth => Some(ControlCommand::OpenBluetooth),
+                        StatusPart::Volume => Some(ControlCommand::ToggleMute),
+                        _ => None,
+                    };
+                    if let Some(c) = cmd {
+                        return (RightClickPlan::StatusCmd(c), Some(dw.app_tx.clone()));
+                    }
                 }
                 (RightClickPlan::BarMenu, Some(dw.app_tx.clone()))
             });
@@ -1921,9 +2138,9 @@ unsafe extern "system" fn dock_wnd_proc(
                         });
                     }
                 }
-                RightClickPlan::StatusWifiSettings => {
+                RightClickPlan::StatusCmd(cmd) => {
                     if let Some(tx) = app_tx {
-                        let _ = tx.send(AppEvent::DockControlCommand(ControlCommand::OpenWifi));
+                        let _ = tx.send(AppEvent::DockControlCommand(cmd));
                     }
                 }
                 RightClickPlan::BarMenu => {

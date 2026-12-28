@@ -14,7 +14,7 @@ pub const DOCK_STATUS_GAP: f32 = 10.0;
 pub const DOCK_WIN_HEIGHT: i32 = 124;
 
 pub fn status_pill_width(has_battery: bool) -> f32 {
-    if has_battery { 212.0 } else { 160.0 }
+    if has_battery { 242.0 } else { 190.0 }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
