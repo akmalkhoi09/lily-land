@@ -11,48 +11,78 @@
 #>
 
 param(
-    [string]$ExternalLocation = (Resolve-Path "$PSScriptRoot\..\target\release").Path
+    [string]$ExternalLocation = ""
 )
 
 $ErrorActionPreference = "Stop"
 
-if (-not (Test-Path (Join-Path $ExternalLocation "lily-land.exe"))) {
-    throw "lily-land.exe tidak ditemukan di $ExternalLocation. Jalankan 'cargo build --release' terlebih dahulu."
-}
-
-$certName = "CN=LilyLandLocal"
-$cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $certName } | Select-Object -First 1
-if (-not $cert) {
-    $cert = New-SelfSignedCertificate -Type Custom -Subject $certName -KeyUsage DigitalSignature `
-        -FriendlyName "Lily-Land Local Dev" -CertStoreLocation "Cert:\CurrentUser\My" `
-        -TextExtension @("2.5.29.37={text}1.3.6.1.5.5.7.3.3", "2.5.29.19={text}")
-}
-
-$assetsDir = Join-Path $PSScriptRoot "assets"
-if (-not (Test-Path $assetsDir)) {
-    New-Item -ItemType Directory -Path $assetsDir | Out-Null
-}
-Add-Type -AssemblyName System.Drawing
-foreach ($spec in @(
-    @{ Name = "StoreLogo.png"; Size = 50 },
-    @{ Name = "Square44x44Logo.png"; Size = 44 },
-    @{ Name = "Square150x150Logo.png"; Size = 150 }
-)) {
-    $out = Join-Path $assetsDir $spec.Name
-    if (-not (Test-Path $out)) {
-        $bmp = New-Object System.Drawing.Bitmap $spec.Size, $spec.Size
-        $g = [System.Drawing.Graphics]::FromImage($bmp)
-        $g.Clear([System.Drawing.Color]::FromArgb(255, 10, 10, 12))
-        $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 52, 211, 153))
-        $pad = [int]($spec.Size * 0.28)
-        $g.FillEllipse($brush, $pad, $pad, $spec.Size - 2 * $pad, $spec.Size - 2 * $pad)
-        $g.Dispose()
-        $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
-        $bmp.Dispose()
+try {
+    if ([string]::IsNullOrWhiteSpace($ExternalLocation)) {
+        $ExternalLocation = (Resolve-Path "$PSScriptRoot\..\target\release").Path
     }
-}
 
-Write-Host "Mendaftarkan Sparse Package dari $PSScriptRoot ke $ExternalLocation..."
-Add-AppxPackage -Register (Join-Path $PSScriptRoot "AppxManifest.xml") -ExternalLocation $ExternalLocation
-Write-Host "Selesai! Jalankan ulang lily-land.exe untuk mengaktifkan listener notifikasi."
-Write-Host "Tips meredam popup ganda: Settings > System > Notifications > pilih app > matikan banner."
+    $exePath = Join-Path $ExternalLocation "lily-land.exe"
+    if (-not (Test-Path $exePath)) {
+        throw "lily-land.exe tidak ditemukan di $ExternalLocation. Jalankan 'cargo build --release' terlebih dahulu."
+    }
+
+    # Cek Developer Mode (dibutuhkan untuk Add-AppxPackage -Register dengan ExternalLocation).
+    $devKey = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue
+    $devEnabled = ($null -ne $devKey) -and ($devKey.AllowDevelopmentWithoutDevLicense -eq 1)
+    if (-not $devEnabled) {
+        Write-Host ""
+        Write-Host "Developer Mode Windows belum aktif." -ForegroundColor Yellow
+        Write-Host "Windows mewajibkan Developer Mode untuk mendaftarkan Sparse Package lokal."
+        Write-Host "Membuka halaman Settings > For developers..."
+        Start-Process "ms-settings:developers"
+        Read-Host "Setelah mengaktifkan Developer Mode di Windows Settings, tekan Enter untuk melanjutkan"
+
+        $devKey = Get-ItemProperty "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\AppModelUnlock" -ErrorAction SilentlyContinue
+        $devEnabled = ($null -ne $devKey) -and ($devKey.AllowDevelopmentWithoutDevLicense -eq 1)
+        if (-not $devEnabled) {
+            throw "Developer Mode masih nonaktif. Aktifkan Developer Mode lalu jalankan ulang Daftar-Notifikasi.cmd."
+        }
+    }
+
+    $assetsDir = Join-Path $PSScriptRoot "assets"
+    if (-not (Test-Path $assetsDir)) {
+        New-Item -ItemType Directory -Path $assetsDir | Out-Null
+    }
+    Add-Type -AssemblyName System.Drawing
+    foreach ($spec in @(
+        @{ Name = "StoreLogo.png"; Size = 50 },
+        @{ Name = "Square44x44Logo.png"; Size = 44 },
+        @{ Name = "Square150x150Logo.png"; Size = 150 }
+    )) {
+        $out = Join-Path $assetsDir $spec.Name
+        if (-not (Test-Path $out)) {
+            $bmp = New-Object System.Drawing.Bitmap $spec.Size, $spec.Size
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.Clear([System.Drawing.Color]::FromArgb(255, 10, 10, 12))
+            $brush = New-Object System.Drawing.SolidBrush ([System.Drawing.Color]::FromArgb(255, 52, 211, 153))
+            $pad = [int]($spec.Size * 0.28)
+            $g.FillEllipse($brush, $pad, $pad, $spec.Size - 2 * $pad, $spec.Size - 2 * $pad)
+            $g.Dispose()
+            $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+        }
+    }
+
+    Write-Host ""
+    Write-Host "Mendaftarkan Sparse Package dari $PSScriptRoot ke $ExternalLocation..."
+    Add-AppxPackage -Register (Join-Path $PSScriptRoot "AppxManifest.xml") -ExternalLocation $ExternalLocation
+
+    $pkg = Get-AppxPackage -Name "LilyLand.DesktopShell" -ErrorAction SilentlyContinue
+    if ($null -eq $pkg) {
+        throw "Registrasi selesai tetapi paket LilyLand.DesktopShell tidak ditemukan."
+    }
+
+    Write-Host ""
+    Write-Host "BERHASIL: $($pkg.PackageFullName) terdaftar." -ForegroundColor Green
+    Write-Host "Tutup lalu jalankan ulang lily-land.exe agar izin notifikasi aktif."
+    Write-Host "Tips meredam popup ganda: Settings > System > Notifications > pilih app > matikan banner."
+} catch {
+    Write-Host ""
+    Write-Host "ERROR: $_" -ForegroundColor Red
+    exit 1
+}

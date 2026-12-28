@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::Sender;
 use std::thread;
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_IGNORE, D2D1_COLOR_F, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
 };
@@ -30,12 +30,10 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWINDOWATTRIBUTE};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, ScreenToClient, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HBRUSH, HFONT,
-    OUT_DEFAULT_PRECIS,
-};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT,
@@ -44,13 +42,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetSystemMetrics,
-    GetWindowTextLengthW, GetWindowTextW, LoadCursorW, MoveWindow, PostMessageW, RegisterClassW,
-    SendMessageW, SetCursor, SetForegroundWindow, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, ES_AUTOHSCROLL, IDC_ARROW, IDC_HAND, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOW,
-    WM_APP, WM_CLOSE, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SETFONT, WM_SIZE, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
-    WS_VISIBLE, WM_KEYDOWN,
+    LoadCursorW, PostMessageW, RegisterClassW, SetCursor, SetForegroundWindow, ShowWindow,
+    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, SM_CXSCREEN, SM_CYSCREEN,
+    SW_SHOW, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SETCURSOR, WM_SIZE, WNDCLASSW, WS_CAPTION,
+    WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 // Warm alabaster palette (WCAG 2.x checked by unit test at bottom of file).
@@ -72,6 +68,28 @@ pub const DASH_HOVER_TINT: u32 = 0xE8E6DF;
 
 const SIDEBAR_W: f32 = 224.0;
 const WM_DASH_CITY_RESULTS: u32 = WM_APP + 61;
+const MAX_INPUT_CHARS: usize = 120;
+const CF_UNICODETEXT: u32 = 13;
+
+struct QuickCity {
+    id: &'static str,
+    label: &'static str,
+    full_name: &'static str,
+    lat: f64,
+    lon: f64,
+    tz: i32,
+}
+
+const QUICK_CITIES: [QuickCity; 8] = [
+    QuickCity { id: "1301", label: "Jakarta", full_name: "KOTA JAKARTA", lat: -6.2088, lon: 106.8456, tz: 7 },
+    QuickCity { id: "1219", label: "Bandung", full_name: "KOTA BANDUNG", lat: -6.9175, lon: 107.6191, tz: 7 },
+    QuickCity { id: "1638", label: "Surabaya", full_name: "KOTA SURABAYA", lat: -7.2575, lon: 112.7521, tz: 7 },
+    QuickCity { id: "1505", label: "Yogyakarta", full_name: "KOTA YOGYAKARTA", lat: -7.7956, lon: 110.3695, tz: 7 },
+    QuickCity { id: "1433", label: "Semarang", full_name: "KOTA SEMARANG", lat: -6.9667, lon: 110.4167, tz: 7 },
+    QuickCity { id: "0228", label: "Medan", full_name: "KOTA MEDAN", lat: 3.5952, lon: 98.6722, tz: 7 },
+    QuickCity { id: "2622", label: "Makassar", full_name: "KOTA MAKASSAR", lat: -5.1477, lon: 119.4327, tz: 8 },
+    QuickCity { id: "1709", label: "Denpasar", full_name: "KOTA DENPASAR", lat: -8.6705, lon: 115.2126, tz: 8 },
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashPage {
@@ -102,6 +120,13 @@ impl DashPage {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputField {
+    CityQuery,
+    MediaIgnore,
+    NotifIgnore,
+}
+
 #[derive(Debug, Clone)]
 pub struct DashboardSnapshot {
     pub config: AppConfig,
@@ -114,6 +139,7 @@ pub struct DashboardSnapshot {
 #[derive(Debug, Clone)]
 enum DashAction {
     SelectPage(DashPage),
+    FocusInput(InputField),
     ToggleIslandExpand,
     SetStyle(IslandStyle),
     ToggleIslandEnabled,
@@ -130,10 +156,13 @@ enum DashAction {
     SaveMediaIgnore,
     SearchCity,
     SelectCity(usize),
+    SelectQuickCity(usize),
     TogglePrayerChime,
     TogglePrivacyHideBody,
     SetNotifDuration(u64),
     SaveNotifIgnore,
+    RunSparseRegister,
+    OpenDeveloperSettings,
     OpenPackagingFolder,
     OpenConfigFile,
 }
@@ -143,6 +172,7 @@ struct HitItem {
     rect: D2D_RECT_F,
     action: DashAction,
     is_sidebar: bool,
+    is_text: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -165,9 +195,14 @@ struct DashboardState {
     focused_idx: Option<usize>,
     hover_tracking: bool,
 
+    active_input: Option<InputField>,
+    city_query: String,
+    media_ignore_text: String,
+    notif_ignore_text: String,
+
     snapshot: DashboardSnapshot,
     app_tx: Sender<AppEvent>,
-    status_note: Option<(String, bool)>, // (message, is_error)
+    status_note: Option<(String, bool)>,
     city_search: CitySearchState,
 
     d2d_factory: ID2D1Factory,
@@ -185,12 +220,6 @@ struct DashboardState {
     fmt_btn_center: IDWriteTextFormat,
     fmt_btn_dark: IDWriteTextFormat,
     fmt_small_center: IDWriteTextFormat,
-
-    edit_font: HFONT,
-    edit_bg_brush: HBRUSH,
-    h_media_ignore: HWND,
-    h_city_query: HWND,
-    h_notif_ignore: HWND,
 
     hits: Vec<HitItem>,
 }
@@ -232,58 +261,6 @@ pub fn active_dashboard_hwnd() -> Option<HWND> {
     DASH_STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd))
 }
 
-pub fn is_dashboard_message(msg: &windows::Win32::UI::WindowsAndMessaging::MSG) -> bool {
-    let Some(hwnd) = active_dashboard_hwnd() else {
-        return false;
-    };
-    if msg.hwnd == hwnd {
-        return false;
-    }
-    // Check if target is one of the embedded EDIT controls.
-    let is_child = DASH_STATE.with(|c| {
-        c.borrow().as_ref().map(|s| {
-            msg.hwnd == s.h_media_ignore
-                || msg.hwnd == s.h_city_query
-                || msg.hwnd == s.h_notif_ignore
-        }).unwrap_or(false)
-    });
-    if !is_child {
-        return false;
-    }
-    if msg.message == WM_KEYDOWN {
-        let vk = msg.wParam.0 as u16;
-        if vk == VK_ESCAPE.0 {
-            unsafe {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            return true;
-        }
-        if vk == VK_TAB.0 {
-            unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::SetFocus(hwnd);
-            }
-            return true;
-        }
-        if vk == VK_RETURN.0 {
-            DASH_STATE.with(|c| {
-                if let Ok(mut b) = c.try_borrow_mut() {
-                    if let Some(s) = b.as_mut() {
-                        match s.page {
-                            DashPage::Prayer => s.run_action(DashAction::SearchCity),
-                            DashPage::MusicLyrics => s.run_action(DashAction::SaveMediaIgnore),
-                            DashPage::Notifications => s.run_action(DashAction::SaveNotifIgnore),
-                            _ => {}
-                        }
-                        s.paint();
-                    }
-                }
-            });
-            return true;
-        }
-    }
-    false
-}
-
 pub fn refresh_snapshot(snapshot: DashboardSnapshot) {
     DASH_STATE.with(|c| {
         if let Ok(mut b) = c.try_borrow_mut() {
@@ -293,6 +270,76 @@ pub fn refresh_snapshot(snapshot: DashboardSnapshot) {
             }
         }
     });
+}
+
+fn find_packaging_dir() -> std::path::PathBuf {
+    let base = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let rel = base.join("..\\..\\packaging");
+    if rel.exists() {
+        return rel;
+    }
+    let cwd = std::path::PathBuf::from("packaging");
+    if cwd.exists() {
+        return cwd;
+    }
+    base
+}
+
+fn read_clipboard_text(hwnd: HWND) -> Option<String> {
+    unsafe {
+        if OpenClipboard(hwnd).is_err() {
+            return None;
+        }
+        let result = (|| {
+            let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+            let hglobal = HGLOBAL(handle.0);
+            let ptr = GlobalLock(hglobal) as *const u16;
+            if ptr.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *ptr.add(len) != 0 && len < MAX_INPUT_CHARS * 2 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            let _ = GlobalUnlock(hglobal);
+            Some(s)
+        })();
+        let _ = CloseClipboard();
+        result
+    }
+}
+
+/// Applies a character keystroke to a text buffer; returns `true` when Enter should submit.
+pub fn apply_input_char(buf: &mut String, ch: char) -> bool {
+    match ch {
+        '\r' | '\n' => true,
+        '\x08' => {
+            buf.pop();
+            false
+        }
+        c if !c.is_control() => {
+            if buf.chars().count() < MAX_INPUT_CHARS {
+                buf.push(c);
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn append_sanitized_paste(buf: &mut String, raw: &str) {
+    for ch in raw.chars() {
+        if ch == '\r' || ch == '\n' {
+            break;
+        }
+        if !ch.is_control() && buf.chars().count() < MAX_INPUT_CHARS {
+            buf.push(ch);
+        }
+    }
 }
 
 pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
@@ -339,14 +386,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
             Default::default(),
             PCWSTR(class_name.as_ptr()),
             PCWSTR(title.as_ptr()),
-            WS_OVERLAPPED
-                | WS_CAPTION
-                | WS_SYSMENU
-                | WS_MINIMIZEBOX
-                | WS_MAXIMIZEBOX
-                | WS_THICKFRAME
-                | WS_CLIPCHILDREN
-                | WS_VISIBLE,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_VISIBLE,
             x,
             y,
             w,
@@ -425,57 +465,6 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
     };
 
     let scale = get_dpi_scale(hwnd);
-    let edit_font_name = wide("Segoe UI");
-    let edit_font = unsafe {
-        CreateFontW(
-            -(13.0 * scale).round() as i32,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            OUT_DEFAULT_PRECIS.0 as u32,
-            CLIP_DEFAULT_PRECIS.0 as u32,
-            CLEARTYPE_QUALITY.0 as u32,
-            (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
-            PCWSTR(edit_font_name.as_ptr()),
-        )
-    };
-    let edit_bg_brush = unsafe { CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00FFFFFF)) };
-
-    let make_edit = |initial: &str| -> HWND {
-        let cls = wide("EDIT");
-        let txt = wide(initial);
-        unsafe {
-            let ctrl = CreateWindowExW(
-                Default::default(),
-                PCWSTR(cls.as_ptr()),
-                PCWSTR(txt.as_ptr()),
-                windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
-                    WS_CHILD.0 | ES_AUTOHSCROLL as u32,
-                ),
-                0,
-                0,
-                100,
-                24,
-                hwnd,
-                None,
-                hinstance,
-                None,
-            )
-            .unwrap_or_default();
-            SendMessageW(ctrl, WM_SETFONT, WPARAM(edit_font.0 as usize), LPARAM(1));
-            ctrl
-        }
-    };
-
-    let h_media_ignore = make_edit(&snapshot.config.media.ignored_apps.join(", "));
-    let h_city_query = make_edit("");
-    let h_notif_ignore = make_edit(&snapshot.config.notifications.ignored_apps.join(", "));
-
     let mut rc = RECT::default();
     unsafe {
         let _ = GetClientRect(hwnd, &mut rc);
@@ -496,6 +485,9 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
     let fmt_btn_dark = make_fmt(13.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
     let fmt_small_center = make_fmt(11.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 
+    let media_ignore_text = snapshot.config.media.ignored_apps.join(", ");
+    let notif_ignore_text = snapshot.config.notifications.ignored_apps.join(", ");
+
     let mut state = DashboardState {
         hwnd,
         scale,
@@ -507,6 +499,10 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         hovered_idx: None,
         focused_idx: None,
         hover_tracking: false,
+        active_input: None,
+        city_query: String::new(),
+        media_ignore_text,
+        notif_ignore_text,
         snapshot,
         app_tx,
         status_note: None,
@@ -526,11 +522,6 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         fmt_btn_center,
         fmt_btn_dark,
         fmt_small_center,
-        edit_font,
-        edit_bg_brush,
-        h_media_ignore,
-        h_city_query,
-        h_notif_ignore,
         hits: Vec::new(),
     };
 
@@ -546,18 +537,6 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
     }
 }
 
-fn get_edit_text(hwnd: HWND) -> String {
-    unsafe {
-        let len = GetWindowTextLengthW(hwnd);
-        if len <= 0 {
-            return String::new();
-        }
-        let mut buf = vec![0u16; len as usize + 1];
-        let copied = GetWindowTextW(hwnd, &mut buf);
-        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
-    }
-}
-
 fn parse_csv_list(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|s| s.trim().to_string())
@@ -565,14 +544,14 @@ fn parse_csv_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
-fn open_path(hwnd: HWND, path: &std::path::Path) {
+fn open_shell_target(hwnd: HWND, target: &str) {
     let op = wide("open");
-    let target = wide(&path.to_string_lossy());
+    let t = wide(target);
     unsafe {
         let _ = ShellExecuteW(
             hwnd,
             PCWSTR(op.as_ptr()),
-            PCWSTR(target.as_ptr()),
+            PCWSTR(t.as_ptr()),
             PCWSTR::null(),
             PCWSTR::null(),
             SW_SHOW,
@@ -581,6 +560,22 @@ fn open_path(hwnd: HWND, path: &std::path::Path) {
 }
 
 impl DashboardState {
+    fn input_buffer_mut(&mut self, field: InputField) -> &mut String {
+        match field {
+            InputField::CityQuery => &mut self.city_query,
+            InputField::MediaIgnore => &mut self.media_ignore_text,
+            InputField::NotifIgnore => &mut self.notif_ignore_text,
+        }
+    }
+
+    fn submit_input(&mut self, field: InputField) {
+        match field {
+            InputField::CityQuery => self.run_action(DashAction::SearchCity),
+            InputField::MediaIgnore => self.run_action(DashAction::SaveMediaIgnore),
+            InputField::NotifIgnore => self.run_action(DashAction::SaveNotifIgnore),
+        }
+    }
+
     fn ensure_render_target(&mut self) {
         if self.rt.is_some() {
             return;
@@ -632,30 +627,6 @@ impl DashboardState {
         self.paint();
     }
 
-    fn hide_all_edits(&self) {
-        unsafe {
-            let _ = ShowWindow(self.h_media_ignore, SW_HIDE);
-            let _ = ShowWindow(self.h_city_query, SW_HIDE);
-            let _ = ShowWindow(self.h_notif_ignore, SW_HIDE);
-        }
-    }
-
-    fn position_edit(&self, edit: HWND, r: D2D_RECT_F) {
-        let x = (r.left * self.scale).round() as i32;
-        let y = (r.top * self.scale).round() as i32;
-        let w = ((r.right - r.left) * self.scale).round().max(10.0) as i32;
-        let h = ((r.bottom - r.top) * self.scale).round().max(10.0) as i32;
-        let visible = r.bottom > 10.0 && r.top < self.height_dip - 10.0;
-        unsafe {
-            if visible {
-                let _ = MoveWindow(edit, x, y, w, h, true);
-                let _ = ShowWindow(edit, SW_SHOW);
-            } else {
-                let _ = ShowWindow(edit, SW_HIDE);
-            }
-        }
-    }
-
     fn persist_config(&mut self, note: Option<&str>) {
         let path = config_path();
         match self.snapshot.config.save(&path) {
@@ -681,7 +652,12 @@ impl DashboardState {
                 self.page = page;
                 self.scroll_y = 0.0;
                 self.focused_idx = None;
+                self.active_input = None;
                 self.status_note = None;
+            }
+            DashAction::FocusInput(field) => {
+                self.active_input = Some(field);
+                self.focused_idx = None;
             }
             DashAction::ToggleIslandExpand => {
                 let _ = self.app_tx.send(AppEvent::ToggleIslandExpand);
@@ -748,15 +724,15 @@ impl DashboardState {
                 self.persist_config(None);
             }
             DashAction::SaveMediaIgnore => {
-                self.snapshot.config.media.ignored_apps =
-                    parse_csv_list(&get_edit_text(self.h_media_ignore));
+                self.snapshot.config.media.ignored_apps = parse_csv_list(&self.media_ignore_text);
                 self.persist_config(Some("Filter aplikasi media tersimpan."));
             }
             DashAction::SearchCity => {
-                let query = get_edit_text(self.h_city_query);
-                if query.trim().len() < 2 {
+                let query = self.city_query.trim().to_string();
+                if query.len() < 2 {
                     self.city_search =
                         CitySearchState::Error("Masukkan minimal 2 huruf nama kota.".to_string());
+                    self.active_input = Some(InputField::CityQuery);
                     return;
                 }
                 self.city_search = CitySearchState::Loading;
@@ -779,8 +755,23 @@ impl DashboardState {
                     if let Some(city) = list.get(idx).cloned() {
                         self.snapshot.config.prayer.city_id = city.id;
                         self.snapshot.config.prayer.city_name = city.lokasi.clone();
-                        self.persist_config(Some(&format!("Kota diubah ke {}.", city.lokasi)));
+                        self.snapshot.prayer = PrayerLoadState::Loading;
+                        self.city_search = CitySearchState::Idle;
+                        self.city_query.clear();
+                        self.active_input = None;
+                        self.persist_config(Some(&format!("Kota diubah ke {}. Memuat jadwal...", city.lokasi)));
                     }
+                }
+            }
+            DashAction::SelectQuickCity(idx) => {
+                if let Some(q) = QUICK_CITIES.get(idx) {
+                    self.snapshot.config.prayer.city_id = q.id.to_string();
+                    self.snapshot.config.prayer.city_name = q.full_name.to_string();
+                    self.snapshot.config.prayer.latitude = q.lat;
+                    self.snapshot.config.prayer.longitude = q.lon;
+                    self.snapshot.config.prayer.timezone_offset_hours = q.tz;
+                    self.snapshot.prayer = PrayerLoadState::Loading;
+                    self.persist_config(Some(&format!("Kota diubah ke {}. Memuat jadwal...", q.full_name)));
                 }
             }
             DashAction::TogglePrayerChime => {
@@ -799,22 +790,32 @@ impl DashboardState {
             }
             DashAction::SaveNotifIgnore => {
                 self.snapshot.config.notifications.ignored_apps =
-                    parse_csv_list(&get_edit_text(self.h_notif_ignore));
+                    parse_csv_list(&self.notif_ignore_text);
                 self.persist_config(Some("Filter notifikasi tersimpan."));
             }
-            DashAction::OpenPackagingFolder => {
-                let mut dir = std::env::current_exe()
-                    .ok()
-                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-                    .unwrap_or_else(|| std::path::PathBuf::from("."));
-                let cand = dir.join("..\\..\\packaging");
-                if cand.exists() {
-                    dir = cand;
+            DashAction::RunSparseRegister => {
+                let cmd = find_packaging_dir().join("Daftar-Notifikasi.cmd");
+                if cmd.exists() {
+                    open_shell_target(self.hwnd, &cmd.to_string_lossy());
+                    self.status_note = Some((
+                        "Jendela registrasi dibuka. Ikuti instruksi di terminal tersebut.".to_string(),
+                        false,
+                    ));
+                } else {
+                    self.status_note = Some((
+                        "File packaging/Daftar-Notifikasi.cmd tidak ditemukan.".to_string(),
+                        true,
+                    ));
                 }
-                open_path(self.hwnd, &dir);
+            }
+            DashAction::OpenDeveloperSettings => {
+                open_shell_target(self.hwnd, "ms-settings:developers");
+            }
+            DashAction::OpenPackagingFolder => {
+                open_shell_target(self.hwnd, &find_packaging_dir().to_string_lossy());
             }
             DashAction::OpenConfigFile => {
-                open_path(self.hwnd, &config_path());
+                open_shell_target(self.hwnd, &config_path().to_string_lossy());
             }
         }
     }
@@ -830,11 +831,9 @@ impl DashboardState {
         };
 
         self.hits.clear();
-        self.hide_all_edits();
 
         let w = self.width_dip;
         let h = self.height_dip;
-        let mut active_edits: Vec<(HWND, D2D_RECT_F)> = Vec::new();
 
         unsafe {
             rt.BeginDraw();
@@ -890,15 +889,9 @@ impl DashboardState {
 
             let end_y = match self.page {
                 DashPage::DynamicIsland => self.draw_page_island(&rt, &brush, content_x, start_y, content_w),
-                DashPage::MusicLyrics => {
-                    self.draw_page_music(&rt, &brush, content_x, start_y, content_w, &mut active_edits)
-                }
-                DashPage::Prayer => {
-                    self.draw_page_prayer(&rt, &brush, content_x, start_y, content_w, &mut active_edits)
-                }
-                DashPage::Notifications => {
-                    self.draw_page_notifications(&rt, &brush, content_x, start_y, content_w, &mut active_edits)
-                }
+                DashPage::MusicLyrics => self.draw_page_music(&rt, &brush, content_x, start_y, content_w),
+                DashPage::Prayer => self.draw_page_prayer(&rt, &brush, content_x, start_y, content_w),
+                DashPage::Notifications => self.draw_page_notifications(&rt, &brush, content_x, start_y, content_w),
                 DashPage::Guide => self.draw_page_guide(&rt, &brush, content_x, start_y, content_w),
             };
             self.content_height = (end_y - start_y) + 28.0;
@@ -949,38 +942,16 @@ impl DashboardState {
                 self.rt = None;
             }
         }
-
-        for (edit, rect) in active_edits {
-            self.position_edit(edit, rect);
-        }
     }
 
     unsafe fn draw_sidebar(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, h: f32) {
-        // Brand mark: obsidian rounded square with capsule cutout + emerald dot.
-        let mark = D2D_RECT_F {
-            left: 18.0,
-            top: 22.0,
-            right: 52.0,
-            bottom: 56.0,
-        };
+        let mark = D2D_RECT_F { left: 18.0, top: 22.0, right: 52.0, bottom: 56.0 };
         brush.SetColor(&color(DASH_INK, 1.0));
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: mark,
-                radiusX: 9.0,
-                radiusY: 9.0,
-            },
-            brush,
-        );
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mark, radiusX: 9.0, radiusY: 9.0 }, brush);
         brush.SetColor(&color(DASH_INK_ON_DARK, 1.0));
         rt.FillRoundedRectangle(
             &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F {
-                    left: mark.left + 6.0,
-                    top: mark.top + 12.0,
-                    right: mark.right - 6.0,
-                    bottom: mark.bottom - 12.0,
-                },
+                rect: D2D_RECT_F { left: mark.left + 6.0, top: mark.top + 12.0, right: mark.right - 6.0, bottom: mark.bottom - 12.0 },
                 radiusX: 5.0,
                 radiusY: 5.0,
             },
@@ -988,158 +959,60 @@ impl DashboardState {
         );
         brush.SetColor(&color(DASH_PILL_EMERALD, 1.0));
         rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F {
-                    x: mark.right - 11.0,
-                    y: (mark.top + mark.bottom) * 0.5,
-                },
-                radiusX: 2.6,
-                radiusY: 2.6,
-            },
+            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: mark.right - 11.0, y: (mark.top + mark.bottom) * 0.5 }, radiusX: 2.6, radiusY: 2.6 },
             brush,
         );
 
-        self.draw_text(
-            rt,
-            "Lily-Land",
-            &self.fmt_brand,
-            D2D_RECT_F {
-                left: 64.0,
-                top: 22.0,
-                right: SIDEBAR_W - 12.0,
-                bottom: 42.0,
-            },
-            brush,
-            DASH_INK,
-        );
-        self.draw_text(
-            rt,
-            "v0.1.0",
-            &self.fmt_meta,
-            D2D_RECT_F {
-                left: 64.0,
-                top: 40.0,
-                right: SIDEBAR_W - 12.0,
-                bottom: 56.0,
-            },
-            brush,
-            DASH_INK_MUTED,
-        );
+        self.draw_text(rt, "Lily-Land", &self.fmt_brand, D2D_RECT_F { left: 64.0, top: 22.0, right: SIDEBAR_W - 12.0, bottom: 42.0 }, brush, DASH_INK);
+        self.draw_text(rt, "v0.1.0", &self.fmt_meta, D2D_RECT_F { left: 64.0, top: 40.0, right: SIDEBAR_W - 12.0, bottom: 56.0 }, brush, DASH_INK_MUTED);
 
         let mut y = 78.0;
         for page in DashPage::ALL {
-            let item_rect = D2D_RECT_F {
-                left: 14.0,
-                top: y,
-                right: SIDEBAR_W - 14.0,
-                bottom: y + 38.0,
-            };
+            let item_rect = D2D_RECT_F { left: 14.0, top: y, right: SIDEBAR_W - 14.0, bottom: y + 38.0 };
             let active = self.page == page;
             let idx = self.hits.len();
             let hovered = self.hovered_idx == Some(idx);
 
             if active {
                 brush.SetColor(&color(DASH_CARD, 1.0));
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: item_rect,
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    },
-                    brush,
-                );
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
                 brush.SetColor(&color(DASH_BORDER, 1.0));
-                rt.DrawRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: item_rect,
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    },
-                    brush,
-                    1.0,
-                    None,
-                );
+                rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 10.0, radiusY: 10.0 }, brush, 1.0, None);
             } else if hovered {
                 brush.SetColor(&color(DASH_HOVER_TINT, 1.0));
-                rt.FillRoundedRectangle(
-                    &D2D1_ROUNDED_RECT {
-                        rect: item_rect,
-                        radiusX: 10.0,
-                        radiusY: 10.0,
-                    },
-                    brush,
-                );
+                rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: item_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
             }
 
             let icon_color = if active { DASH_INK } else { DASH_INK_SECONDARY };
             draw_nav_icon(rt, page, item_rect.left + 12.0, (item_rect.top + item_rect.bottom) * 0.5, brush, icon_color);
-
             self.draw_text(
                 rt,
                 page.label(),
                 if active { &self.fmt_nav_active } else { &self.fmt_nav },
-                D2D_RECT_F {
-                    left: item_rect.left + 36.0,
-                    top: item_rect.top,
-                    right: item_rect.right - 8.0,
-                    bottom: item_rect.bottom,
-                },
+                D2D_RECT_F { left: item_rect.left + 36.0, top: item_rect.top, right: item_rect.right - 8.0, bottom: item_rect.bottom },
                 brush,
                 if active { DASH_INK } else { DASH_INK_SECONDARY },
             );
-
-            self.hits.push(HitItem {
-                rect: item_rect,
-                action: DashAction::SelectPage(page),
-                is_sidebar: true,
-            });
+            self.hits.push(HitItem { rect: item_rect, action: DashAction::SelectPage(page), is_sidebar: true, is_text: false });
             y += 44.0;
         }
 
-        // Bottom real status line + primary action button.
         let status_y = h - 76.0;
         let island_on = self.snapshot.config.island.enabled;
-        brush.SetColor(&color(
-            if island_on { DASH_ACCENT_EMERALD } else { DASH_CONTROL_BORDER },
-            1.0,
-        ));
-        rt.FillEllipse(
-            &D2D1_ELLIPSE {
-                point: D2D_POINT_2F { x: 22.0, y: status_y + 9.0 },
-                radiusX: 3.5,
-                radiusY: 3.5,
-            },
-            brush,
-        );
+        brush.SetColor(&color(if island_on { DASH_ACCENT_EMERALD } else { DASH_CONTROL_BORDER }, 1.0));
+        rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: 22.0, y: status_y + 9.0 }, radiusX: 3.5, radiusY: 3.5 }, brush);
         self.draw_text(
             rt,
             if island_on { "Island aktif" } else { "Island nonaktif" },
             &self.fmt_meta,
-            D2D_RECT_F {
-                left: 32.0,
-                top: status_y,
-                right: SIDEBAR_W - 14.0,
-                bottom: status_y + 18.0,
-            },
+            D2D_RECT_F { left: 32.0, top: status_y, right: SIDEBAR_W - 14.0, bottom: status_y + 18.0 },
             brush,
             DASH_INK_SECONDARY,
         );
 
-        let btn_rect = D2D_RECT_F {
-            left: 14.0,
-            top: h - 52.0,
-            right: SIDEBAR_W - 14.0,
-            bottom: h - 14.0,
-        };
+        let btn_rect = D2D_RECT_F { left: 14.0, top: h - 52.0, right: SIDEBAR_W - 14.0, bottom: h - 14.0 };
         brush.SetColor(&color(DASH_INK, 1.0));
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: btn_rect,
-                radiusX: 10.0,
-                radiusY: 10.0,
-            },
-            brush,
-        );
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
         self.draw_text(
             rt,
             if self.snapshot.island_expanded { "Tutup Island" } else { "Buka Island" },
@@ -1148,176 +1021,68 @@ impl DashboardState {
             brush,
             DASH_INK_ON_DARK,
         );
-        self.hits.push(HitItem {
-            rect: btn_rect,
-            action: DashAction::ToggleIslandExpand,
-            is_sidebar: true,
-        });
+        self.hits.push(HitItem { rect: btn_rect, action: DashAction::ToggleIslandExpand, is_sidebar: true, is_text: false });
     }
 
-    unsafe fn draw_page_island(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        x: f32,
-        mut y: f32,
-        w: f32,
-    ) -> f32 {
+    unsafe fn draw_page_island(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
         self.draw_heading(rt, brush, "Dynamic Island", x, y, w);
         y += 42.0;
 
-        // 2-card Style Picker (Dynamic Pill vs Flush Notch).
         let gap = 12.0;
         let card_w = (w - gap) * 0.5;
         let card_h = 104.0;
         let styles = [
-            (
-                IslandStyle::DynamicPill,
-                "Dynamic Pill",
-                "Kapsul melayang di tengah atas",
-            ),
-            (
-                IslandStyle::FlushNotch,
-                "Flush Notch",
-                "Menempel rata di tepi atas layar",
-            ),
+            (IslandStyle::DynamicPill, "Dynamic Pill", "Kapsul melayang di tengah atas"),
+            (IslandStyle::FlushNotch, "Flush Notch", "Menempel rata di tepi atas layar"),
         ];
         for (i, (st, title, sub)) in styles.iter().enumerate() {
             let cx = x + i as f32 * (card_w + gap);
-            let card_rect = D2D_RECT_F {
-                left: cx,
-                top: y,
-                right: cx + card_w,
-                bottom: y + card_h,
-            };
+            let card_rect = D2D_RECT_F { left: cx, top: y, right: cx + card_w, bottom: y + card_h };
             let selected = self.snapshot.config.island.style == *st;
             brush.SetColor(&color(DASH_CARD, 1.0));
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: card_rect,
-                    radiusX: 12.0,
-                    radiusY: 12.0,
-                },
-                brush,
-            );
-            brush.SetColor(&color(
-                if selected { DASH_INK } else { DASH_BORDER },
-                1.0,
-            ));
-            rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: card_rect,
-                    radiusX: 12.0,
-                    radiusY: 12.0,
-                },
-                brush,
-                if selected { 1.6 } else { 1.0 },
-                None,
-            );
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_rect, radiusX: 12.0, radiusY: 12.0 }, brush);
+            brush.SetColor(&color(if selected { DASH_INK } else { DASH_BORDER }, 1.0));
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card_rect, radiusX: 12.0, radiusY: 12.0 }, brush, if selected { 1.6 } else { 1.0 }, None);
 
-            // Schematic mini desktop preview inside card.
-            let prev = D2D_RECT_F {
-                left: cx + 10.0,
-                top: y + 10.0,
-                right: cx + card_w - 10.0,
-                bottom: y + 54.0,
-            };
+            let prev = D2D_RECT_F { left: cx + 10.0, top: y + 10.0, right: cx + card_w - 10.0, bottom: y + 54.0 };
             brush.SetColor(&color(DASH_SIDEBAR, 1.0));
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: prev,
-                    radiusX: 7.0,
-                    radiusY: 7.0,
-                },
-                brush,
-            );
-            // Tiny decorative window bar hints.
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: prev, radiusX: 7.0, radiusY: 7.0 }, brush);
             brush.SetColor(&color(DASH_CONTROL_BORDER, 0.45));
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: prev.left + 10.0, y: prev.top + 10.0 }, radiusX: 2.0, radiusY: 2.0 }, brush);
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: prev.left + 17.0, y: prev.top + 10.0 }, radiusX: 2.0, radiusY: 2.0 }, brush);
-            rt.FillRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: prev.right - 26.0, top: prev.top + 8.5, right: prev.right - 9.0, bottom: prev.top + 11.5 },
-                    radiusX: 1.5,
-                    radiusY: 1.5,
-                },
-                brush,
-            );
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: prev.right - 26.0, top: prev.top + 8.5, right: prev.right - 9.0, bottom: prev.top + 11.5 }, radiusX: 1.5, radiusY: 1.5 }, brush);
 
             let island_w = 88.0;
             let island_x = (prev.left + prev.right - island_w) * 0.5;
             if *st == IslandStyle::DynamicPill {
-                let p = D2D_RECT_F {
-                    left: island_x,
-                    top: prev.top + 5.0,
-                    right: island_x + island_w,
-                    bottom: prev.top + 25.0,
-                };
+                let p = D2D_RECT_F { left: island_x, top: prev.top + 5.0, right: island_x + island_w, bottom: prev.top + 25.0 };
                 brush.SetColor(&color(DASH_INK, 1.0));
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: p, radiusX: 10.0, radiusY: 10.0 }, brush);
                 brush.SetColor(&color(DASH_PILL_EMERALD, 1.0));
                 rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: p.right - 10.0, y: (p.top + p.bottom) * 0.5 }, radiusX: 2.2, radiusY: 2.2 }, brush);
             } else {
-                let p = D2D_RECT_F {
-                    left: island_x,
-                    top: prev.top,
-                    right: island_x + island_w,
-                    bottom: prev.top + 22.0,
-                };
+                let p = D2D_RECT_F { left: island_x, top: prev.top, right: island_x + island_w, bottom: prev.top + 22.0 };
                 brush.SetColor(&color(DASH_INK, 1.0));
                 rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: p, radiusX: 7.0, radiusY: 7.0 }, brush);
-                // Flatten top corners so preview clearly reads as flush notch.
                 rt.FillRectangle(&D2D_RECT_F { bottom: prev.top + 9.0, ..p }, brush);
                 brush.SetColor(&color(DASH_PILL_EMERALD, 1.0));
                 rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: p.right - 10.0, y: prev.top + 11.0 }, radiusX: 2.2, radiusY: 2.2 }, brush);
             }
 
-            self.draw_text(
-                rt,
-                title,
-                &self.fmt_row_title,
-                D2D_RECT_F { left: cx + 14.0, top: y + 60.0, right: cx + card_w - 40.0, bottom: y + 80.0 },
-                brush,
-                DASH_INK,
-            );
-            self.draw_text(
-                rt,
-                sub,
-                &self.fmt_row_sub,
-                D2D_RECT_F { left: cx + 14.0, top: y + 78.0, right: cx + card_w - 40.0, bottom: y + 96.0 },
-                brush,
-                DASH_INK_SECONDARY,
-            );
+            self.draw_text(rt, title, &self.fmt_row_title, D2D_RECT_F { left: cx + 14.0, top: y + 60.0, right: cx + card_w - 40.0, bottom: y + 80.0 }, brush, DASH_INK);
+            self.draw_text(rt, sub, &self.fmt_row_sub, D2D_RECT_F { left: cx + 14.0, top: y + 78.0, right: cx + card_w - 40.0, bottom: y + 96.0 }, brush, DASH_INK_SECONDARY);
             if selected {
                 let c_pt = D2D_POINT_2F { x: cx + card_w - 22.0, y: y + 78.0 };
                 brush.SetColor(&color(DASH_INK, 1.0));
                 rt.FillEllipse(&D2D1_ELLIPSE { point: c_pt, radiusX: 9.0, radiusY: 9.0 }, brush);
                 brush.SetColor(&color(DASH_INK_ON_DARK, 1.0));
-                rt.DrawLine(
-                    D2D_POINT_2F { x: c_pt.x - 3.5, y: c_pt.y + 0.3 },
-                    D2D_POINT_2F { x: c_pt.x - 1.0, y: c_pt.y + 3.0 },
-                    brush,
-                    1.6,
-                    None,
-                );
-                rt.DrawLine(
-                    D2D_POINT_2F { x: c_pt.x - 1.0, y: c_pt.y + 3.0 },
-                    D2D_POINT_2F { x: c_pt.x + 3.8, y: c_pt.y - 2.6 },
-                    brush,
-                    1.6,
-                    None,
-                );
+                rt.DrawLine(D2D_POINT_2F { x: c_pt.x - 3.5, y: c_pt.y + 0.3 }, D2D_POINT_2F { x: c_pt.x - 1.0, y: c_pt.y + 3.0 }, brush, 1.6, None);
+                rt.DrawLine(D2D_POINT_2F { x: c_pt.x - 1.0, y: c_pt.y + 3.0 }, D2D_POINT_2F { x: c_pt.x + 3.8, y: c_pt.y - 2.6 }, brush, 1.6, None);
             }
-
-            self.hits.push(HitItem {
-                rect: card_rect,
-                action: DashAction::SetStyle(*st),
-                is_sidebar: false,
-            });
+            self.hits.push(HitItem { rect: card_rect, action: DashAction::SetStyle(*st), is_sidebar: false, is_text: false });
         }
-        y += card_h + 14.0;
+        y += card_h + 12.0;
 
-        // Grouped toggle card (7 real instant-apply controls).
         let cfg = &self.snapshot.config;
         let rows = [
             ("Tampilkan Dynamic Island", "Aktifkan overlay kapsul di tepi atas layar utama", cfg.island.enabled, DashAction::ToggleIslandEnabled),
@@ -1341,73 +1106,28 @@ impl DashboardState {
         }
         y += group_h + 12.0;
 
-        // Bottom grouped segmented card.
         let bot_h = 100.0;
         self.draw_card_box(rt, brush, x, y, w, bot_h);
         let hover_opts = [(150u64, "150ms"), (200, "200ms"), (350, "350ms"), (0, "Off")];
-        let active_hover = hover_opts
-            .iter()
-            .position(|(v, _)| *v == self.snapshot.config.island.hover_delay_ms)
-            .unwrap_or(1);
-        let hover_actions: Vec<(&str, DashAction)> = hover_opts
-            .iter()
-            .map(|(v, lbl)| (*lbl, DashAction::SetHoverDelay(*v)))
-            .collect();
-        self.draw_segmented_row(
-            rt,
-            brush,
-            x,
-            y,
-            w,
-            50.0,
-            "Jeda Hover Anti-Salah Klik",
-            "Tunda preview agar tidak menutupi tab browser",
-            &hover_actions,
-            active_hover,
-        );
+        let active_hover = hover_opts.iter().position(|(v, _)| *v == self.snapshot.config.island.hover_delay_ms).unwrap_or(1);
+        let hover_actions: Vec<(&str, DashAction)> = hover_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetHoverDelay(*v))).collect();
+        self.draw_segmented_row(rt, brush, x, y, w, 50.0, "Jeda Hover Anti-Salah Klik", "Tunda preview agar tidak menutupi tab browser", &hover_actions, active_hover);
         brush.SetColor(&color(DASH_BORDER, 1.0));
         rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 50.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 50.0 }, brush, 1.0, None);
 
         let cd_opts = [(5u32, "5m"), (10, "10m"), (15, "15m"), (30, "30m")];
-        let active_cd = cd_opts
-            .iter()
-            .position(|(v, _)| *v == self.snapshot.config.prayer.countdown_minutes)
-            .unwrap_or(2);
-        let cd_actions: Vec<(&str, DashAction)> = cd_opts
-            .iter()
-            .map(|(v, lbl)| (*lbl, DashAction::SetCountdown(*v)))
-            .collect();
-        self.draw_segmented_row(
-            rt,
-            brush,
-            x,
-            y + 50.0,
-            w,
-            50.0,
-            "Countdown Sholat",
-            "Hitung mundur di samping pill sebelum waktu sholat",
-            &cd_actions,
-            active_cd,
-        );
+        let active_cd = cd_opts.iter().position(|(v, _)| *v == self.snapshot.config.prayer.countdown_minutes).unwrap_or(2);
+        let cd_actions: Vec<(&str, DashAction)> = cd_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetCountdown(*v))).collect();
+        self.draw_segmented_row(rt, brush, x, y + 50.0, w, 50.0, "Countdown Sholat", "Hitung mundur di samping pill sebelum waktu sholat", &cd_actions, active_cd);
         y += bot_h + 12.0;
 
-        y = self.draw_status_note(rt, brush, x, y, w);
-        y
+        self.draw_status_note(rt, brush, x, y, w)
     }
 
-    unsafe fn draw_page_music(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        x: f32,
-        mut y: f32,
-        w: f32,
-        edits: &mut Vec<(HWND, D2D_RECT_F)>,
-    ) -> f32 {
+    unsafe fn draw_page_music(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
         self.draw_heading(rt, brush, "Musik & Lirik", x, y, w);
         y += 42.0;
 
-        // Live SMTC status card.
         self.draw_card_box(rt, brush, x, y, w, 74.0);
         if let Some(m) = &self.snapshot.media {
             let status_txt = match m.status {
@@ -1415,44 +1135,12 @@ impl DashboardState {
                 PlaybackStatus::Paused => "Dijeda",
                 PlaybackStatus::Stopped => "Berhenti",
             };
-            self.draw_text(
-                rt,
-                &format!("{} ({status_txt})", m.title),
-                &self.fmt_row_title,
-                D2D_RECT_F { left: x + 16.0, top: y + 14.0, right: x + w - 16.0, bottom: y + 36.0 },
-                brush,
-                DASH_INK,
-            );
-            let sub = if m.artist.trim().is_empty() {
-                m.app_id.clone()
-            } else {
-                format!("{}  ·  {}", m.artist, m.app_id)
-            };
-            self.draw_text(
-                rt,
-                &sub,
-                &self.fmt_row_sub,
-                D2D_RECT_F { left: x + 16.0, top: y + 38.0, right: x + w - 16.0, bottom: y + 58.0 },
-                brush,
-                DASH_INK_SECONDARY,
-            );
+            self.draw_text(rt, &format!("{} ({status_txt})", m.title), &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 14.0, right: x + w - 16.0, bottom: y + 36.0 }, brush, DASH_INK);
+            let sub = if m.artist.trim().is_empty() { m.app_id.clone() } else { format!("{}  ·  {}", m.artist, m.app_id) };
+            self.draw_text(rt, &sub, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 38.0, right: x + w - 16.0, bottom: y + 58.0 }, brush, DASH_INK_SECONDARY);
         } else {
-            self.draw_text(
-                rt,
-                "Tidak ada media yang diputar",
-                &self.fmt_row_title,
-                D2D_RECT_F { left: x + 16.0, top: y + 14.0, right: x + w - 16.0, bottom: y + 36.0 },
-                brush,
-                DASH_INK,
-            );
-            self.draw_text(
-                rt,
-                "Putar lagu di Spotify, Apple Music, atau browser agar terdeteksi otomatis via SMTC.",
-                &self.fmt_row_sub,
-                D2D_RECT_F { left: x + 16.0, top: y + 38.0, right: x + w - 16.0, bottom: y + 58.0 },
-                brush,
-                DASH_INK_SECONDARY,
-            );
+            self.draw_text(rt, "Tidak ada media yang diputar", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 14.0, right: x + w - 16.0, bottom: y + 36.0 }, brush, DASH_INK);
+            self.draw_text(rt, "Putar lagu di Spotify, Apple Music, atau browser agar terdeteksi otomatis via SMTC.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 38.0, right: x + w - 16.0, bottom: y + 58.0 }, brush, DASH_INK_SECONDARY);
         }
         y += 88.0;
 
@@ -1475,52 +1163,28 @@ impl DashboardState {
         }
         y += group_h + 14.0;
 
-        // Ignored media apps card with native EDIT control.
         let card_h = 98.0;
         self.draw_card_box(rt, brush, x, y, w, card_h);
-        self.draw_text(
-            rt,
-            "Filter Aplikasi Media yang Diabaikan",
-            &self.fmt_row_title,
-            D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 32.0 },
-            brush,
-            DASH_INK,
-        );
-        self.draw_text(
-            rt,
-            "Pisahkan dengan koma, contoh: chrome.exe, msedge.exe",
-            &self.fmt_row_sub,
-            D2D_RECT_F { left: x + 16.0, top: y + 32.0, right: x + w - 16.0, bottom: y + 50.0 },
-            brush,
-            DASH_INK_SECONDARY,
-        );
-        let edit_box = D2D_RECT_F { left: x + 16.0, top: y + 56.0, right: x + w - 134.0, bottom: y + 84.0 };
-        self.draw_input_frame(rt, brush, edit_box);
-        edits.push((self.h_media_ignore, inset(edit_box, 8.0, 5.0)));
+        self.draw_text(rt, "Filter Aplikasi Media yang Diabaikan", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 32.0 }, brush, DASH_INK);
+        self.draw_text(rt, "Pisahkan dengan koma, contoh: chrome.exe, msedge.exe", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 32.0, right: x + w - 16.0, bottom: y + 50.0 }, brush, DASH_INK_SECONDARY);
 
-        let save_btn = D2D_RECT_F { left: x + w - 122.0, top: y + 56.0, right: x + w - 16.0, bottom: y + 84.0 };
+        let edit_box = D2D_RECT_F { left: x + 16.0, top: y + 56.0, right: x + w - 134.0, bottom: y + 86.0 };
+        let val = self.media_ignore_text.clone();
+        self.draw_text_input(rt, brush, edit_box, InputField::MediaIgnore, &val, "Contoh: chrome.exe, vlc.exe");
+
+        let save_btn = D2D_RECT_F { left: x + w - 122.0, top: y + 56.0, right: x + w - 16.0, bottom: y + 86.0 };
         self.draw_button_pill(rt, brush, save_btn, "Simpan Filter", true, DashAction::SaveMediaIgnore);
         y += card_h + 12.0;
 
-        y = self.draw_status_note(rt, brush, x, y, w);
-        y
+        self.draw_status_note(rt, brush, x, y, w)
     }
 
-    unsafe fn draw_page_prayer(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        x: f32,
-        mut y: f32,
-        w: f32,
-        edits: &mut Vec<(HWND, D2D_RECT_F)>,
-    ) -> f32 {
+    unsafe fn draw_page_prayer(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
         self.draw_heading(rt, brush, "Jadwal Sholat", x, y, w);
         y += 42.0;
 
-        // Active city + 5-prayer table card.
         let now_dt = Local::now().naive_local();
-        let table_h = 204.0;
+        let table_h = 200.0;
         self.draw_card_box(rt, brush, x, y, w, table_h);
         self.draw_text(
             rt,
@@ -1533,7 +1197,7 @@ impl DashboardState {
         match &self.snapshot.prayer {
             PrayerLoadState::Loading => {
                 self.draw_text(rt, "Memuat...", &self.fmt_meta_right, D2D_RECT_F { left: x + w - 120.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK_MUTED);
-                self.draw_text(rt, "Sedang mengambil jadwal sholat bulanan.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 60.0, right: x + w - 16.0, bottom: y + 84.0 }, brush, DASH_INK_SECONDARY);
+                self.draw_text(rt, "Sedang mengambil jadwal sholat bulanan...", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 60.0, right: x + w - 16.0, bottom: y + 84.0 }, brush, DASH_INK_SECONDARY);
             }
             PrayerLoadState::Error(err) => {
                 self.draw_text(rt, "Gagal", &self.fmt_meta_right, D2D_RECT_F { left: x + w - 120.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_ERROR_TEXT);
@@ -1541,81 +1205,69 @@ impl DashboardState {
             }
             PrayerLoadState::Ready { today, tomorrow, source, .. } => {
                 let status = next_prayer_status(today, tomorrow, now_dt, self.snapshot.config.prayer.countdown_minutes);
-                self.draw_text(
-                    rt,
-                    source.label(),
-                    &self.fmt_meta_right,
-                    D2D_RECT_F { left: x + w - 130.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 },
-                    brush,
-                    DASH_INK_MUTED,
-                );
-                let mut ry = y + 40.0;
+                self.draw_text(rt, source.label(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 130.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK_MUTED);
+                let mut ry = y + 38.0;
                 for (name, time) in today.times {
                     let is_next = status.next_name == name;
                     if is_next {
                         brush.SetColor(&color(DASH_SIDEBAR, 1.0));
                         rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT {
-                                rect: D2D_RECT_F { left: x + 12.0, top: ry, right: x + w - 12.0, bottom: ry + 28.0 },
-                                radiusX: 7.0,
-                                radiusY: 7.0,
-                            },
+                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 12.0, top: ry, right: x + w - 12.0, bottom: ry + 28.0 }, radiusX: 7.0, radiusY: 7.0 },
                             brush,
                         );
                     }
-                    let label = if is_next {
-                        format!("{}  (berikutnya)", name.label())
-                    } else {
-                        name.label().to_string()
-                    };
-                    self.draw_text(
-                        rt,
-                        &label,
-                        if is_next { &self.fmt_nav_active } else { &self.fmt_row_sub },
-                        D2D_RECT_F { left: x + 20.0, top: ry, right: x + w - 90.0, bottom: ry + 28.0 },
-                        brush,
-                        if is_next { DASH_ACCENT_EMERALD } else { DASH_INK },
-                    );
-                    self.draw_tabular_text(
-                        rt,
-                        &time.format("%H:%M").to_string(),
-                        &self.fmt_meta_right,
-                        D2D_RECT_F { left: x + w - 90.0, top: ry, right: x + w - 20.0, bottom: ry + 28.0 },
-                        brush,
-                        if is_next { DASH_ACCENT_EMERALD } else { DASH_INK_SECONDARY },
-                    );
-                    ry += 31.0;
+                    let label = if is_next { format!("{}  (berikutnya)", name.label()) } else { name.label().to_string() };
+                    self.draw_text(rt, &label, if is_next { &self.fmt_nav_active } else { &self.fmt_row_sub }, D2D_RECT_F { left: x + 20.0, top: ry, right: x + w - 90.0, bottom: ry + 28.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK });
+                    self.draw_tabular_text(rt, &time.format("%H:%M").to_string(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 90.0, top: ry, right: x + w - 20.0, bottom: ry + 28.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK_SECONDARY });
+                    ry += 30.0;
                 }
             }
         }
-        y += table_h + 14.0;
+        y += table_h + 12.0;
 
-        // City search card.
+        // City search card + 1-click quick-pick grid when idle.
         let extra_h = match &self.city_search {
-            CitySearchState::Idle => 0.0,
+            CitySearchState::Idle => 88.0, // "Kota Populer" label + 2 rows of 4 chips
             CitySearchState::Loading | CitySearchState::Error(_) => 34.0,
-            CitySearchState::Results(items) => (items.len().min(4).max(1) as f32) * 32.0 + 6.0,
+            CitySearchState::Results(items) => (items.len().min(6).max(1) as f32) * 32.0 + 6.0,
         };
-        let search_h = 88.0 + extra_h;
+        let search_h = 84.0 + extra_h;
         self.draw_card_box(rt, brush, x, y, w, search_h);
-        self.draw_text(
-            rt,
-            "Cari Kota (MyQuran API)",
-            &self.fmt_row_title,
-            D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 32.0 },
-            brush,
-            DASH_INK,
-        );
-        let q_box = D2D_RECT_F { left: x + 16.0, top: y + 40.0, right: x + w - 122.0, bottom: y + 68.0 };
-        self.draw_input_frame(rt, brush, q_box);
-        edits.push((self.h_city_query, inset(q_box, 8.0, 5.0)));
+        self.draw_text(rt, "Cari Kota (MyQuran API)", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 32.0 }, brush, DASH_INK);
 
-        let search_btn = D2D_RECT_F { left: x + w - 110.0, top: y + 40.0, right: x + w - 16.0, bottom: y + 68.0 };
+        let q_box = D2D_RECT_F { left: x + 16.0, top: y + 40.0, right: x + w - 122.0, bottom: y + 70.0 };
+        let q_val = self.city_query.clone();
+        self.draw_text_input(rt, brush, q_box, InputField::CityQuery, &q_val, "Ketik nama kota (mis. Bandung, Surabaya)...");
+
+        let search_btn = D2D_RECT_F { left: x + w - 110.0, top: y + 40.0, right: x + w - 16.0, bottom: y + 70.0 };
         self.draw_button_pill(rt, brush, search_btn, "Cari Kota", true, DashAction::SearchCity);
 
-        let ry_base = y + 78.0;
+        let ry_base = y + 80.0;
         match self.city_search.clone() {
-            CitySearchState::Idle => {}
+            CitySearchState::Idle => {
+                self.draw_text(rt, "Kota Populer (1 klik)", &self.fmt_meta, D2D_RECT_F { left: x + 16.0, top: ry_base, right: x + w - 16.0, bottom: ry_base + 18.0 }, brush, DASH_INK_MUTED);
+                let chip_gap = 8.0;
+                let cols = 4usize;
+                let chip_w = (w - 32.0 - chip_gap * (cols as f32 - 1.0)) / cols as f32;
+                let chip_h = 28.0;
+                for (i, qc) in QUICK_CITIES.iter().enumerate() {
+                    let col = i % cols;
+                    let row = i / cols;
+                    let cx = x + 16.0 + col as f32 * (chip_w + chip_gap);
+                    let cy = ry_base + 22.0 + row as f32 * (chip_h + 6.0);
+                    let cr = D2D_RECT_F { left: cx, top: cy, right: cx + chip_w, bottom: cy + chip_h };
+                    let active = self.snapshot.config.prayer.city_id == qc.id;
+                    let rr = D2D1_ROUNDED_RECT { rect: cr, radiusX: 7.0, radiusY: 7.0 };
+                    brush.SetColor(&color(if active { DASH_INK } else { DASH_SIDEBAR }, 1.0));
+                    rt.FillRoundedRectangle(&rr, brush);
+                    if !active {
+                        brush.SetColor(&color(DASH_BORDER, 1.0));
+                        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
+                    }
+                    self.draw_text(rt, qc.label, &self.fmt_small_center, cr, brush, if active { DASH_INK_ON_DARK } else { DASH_INK });
+                    self.hits.push(HitItem { rect: cr, action: DashAction::SelectQuickCity(i), is_sidebar: false, is_text: false });
+                }
+            }
             CitySearchState::Loading => {
                 self.draw_text(rt, "Mencari daftar kota di MyQuran...", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: ry_base, right: x + w - 16.0, bottom: ry_base + 24.0 }, brush, DASH_INK_SECONDARY);
             }
@@ -1626,92 +1278,69 @@ impl DashboardState {
                 if items.is_empty() {
                     self.draw_text(rt, "Tidak ada kota yang cocok.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: ry_base, right: x + w - 16.0, bottom: ry_base + 24.0 }, brush, DASH_INK_SECONDARY);
                 } else {
-                    for (i, city) in items.iter().take(4).enumerate() {
+                    for (i, city) in items.iter().take(6).enumerate() {
                         let rr = D2D_RECT_F { left: x + 16.0, top: ry_base + i as f32 * 32.0, right: x + w - 16.0, bottom: ry_base + i as f32 * 32.0 + 28.0 };
                         let active = city.id == self.snapshot.config.prayer.city_id;
                         brush.SetColor(&color(if active { DASH_SIDEBAR } else { DASH_BG }, 1.0));
                         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rr, radiusX: 7.0, radiusY: 7.0 }, brush);
+                        brush.SetColor(&color(DASH_BORDER, 1.0));
+                        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: rr, radiusX: 7.0, radiusY: 7.0 }, brush, 1.0, None);
                         self.draw_text(rt, &format!("{} ({})", city.lokasi, city.id), &self.fmt_row_sub, inset(rr, 10.0, 0.0), brush, DASH_INK);
-                        self.hits.push(HitItem { rect: rr, action: DashAction::SelectCity(i), is_sidebar: false });
+                        self.hits.push(HitItem { rect: rr, action: DashAction::SelectCity(i), is_sidebar: false, is_text: false });
                     }
                 }
             }
         }
-        y += search_h + 14.0;
+        y += search_h + 12.0;
 
-        // Prayer options card.
-        let opts_h = 160.0;
+        let opts_h = 152.0;
         self.draw_card_box(rt, brush, x, y, w, opts_h);
         let cd_opts = [(5u32, "5m"), (10, "10m"), (15, "15m"), (30, "30m")];
         let active_cd = cd_opts.iter().position(|(v, _)| *v == self.snapshot.config.prayer.countdown_minutes).unwrap_or(2);
         let cd_actions: Vec<(&str, DashAction)> = cd_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetCountdown(*v))).collect();
-        self.draw_segmented_row(rt, brush, x, y, w, 54.0, "Countdown Sebelum Sholat", "Durasi hitung mundur di pill", &cd_actions, active_cd);
+        self.draw_segmented_row(rt, brush, x, y, w, 52.0, "Countdown Sebelum Sholat", "Durasi hitung mundur di pill", &cd_actions, active_cd);
         brush.SetColor(&color(DASH_BORDER, 1.0));
-        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 54.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 54.0 }, brush, 1.0, None);
-        self.draw_toggle_row(rt, brush, x, y + 54.0, w, 53.0, "Bunyi Notif Lembut", "Chime bawaan Windows saat masuk waktu sholat", self.snapshot.config.prayer.chime_enabled, DashAction::TogglePrayerChime);
+        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 52.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 52.0 }, brush, 1.0, None);
+        self.draw_toggle_row(rt, brush, x, y + 52.0, w, 50.0, "Bunyi Notif Lembut", "Chime bawaan Windows saat masuk waktu sholat", self.snapshot.config.prayer.chime_enabled, DashAction::TogglePrayerChime);
         brush.SetColor(&color(DASH_BORDER, 1.0));
-        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 107.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 107.0 }, brush, 1.0, None);
-        self.draw_toggle_row(rt, brush, x, y + 107.0, w, 53.0, "Tampil saat Fullscreen", "Override sembunyi fullscreen khusus pengingat sholat", self.snapshot.config.island.prayer_override_fullscreen, DashAction::TogglePrayerFullscreen);
+        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 102.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 102.0 }, brush, 1.0, None);
+        self.draw_toggle_row(rt, brush, x, y + 102.0, w, 50.0, "Tampil saat Fullscreen", "Override sembunyi fullscreen khusus pengingat sholat", self.snapshot.config.island.prayer_override_fullscreen, DashAction::TogglePrayerFullscreen);
         y += opts_h + 12.0;
 
-        y = self.draw_status_note(rt, brush, x, y, w);
-        y
+        self.draw_status_note(rt, brush, x, y, w)
     }
 
-    unsafe fn draw_page_notifications(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        x: f32,
-        mut y: f32,
-        w: f32,
-        edits: &mut Vec<(HWND, D2D_RECT_F)>,
-    ) -> f32 {
+    unsafe fn draw_page_notifications(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
         self.draw_heading(rt, brush, "Notifikasi", x, y, w);
         y += 42.0;
 
-        // Access status card.
         let allowed = self.snapshot.notification_access == NotificationAccessState::Allowed;
-        let status_h = if allowed { 66.0 } else { 88.0 };
+        let status_h = if allowed { 66.0 } else { 116.0 };
         brush.SetColor(&color(if allowed { DASH_CARD } else { DASH_WARN_BG }, 1.0));
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + status_h },
-                radiusX: 12.0,
-                radiusY: 12.0,
-            },
-            brush,
-        );
+        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + status_h }, radiusX: 12.0, radiusY: 12.0 }, brush);
         brush.SetColor(&color(if allowed { DASH_BORDER } else { DASH_WARN_TEXT }, 0.6));
-        rt.DrawRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + status_h },
-                radiusX: 12.0,
-                radiusY: 12.0,
-            },
-            brush,
-            1.0,
-            None,
-        );
+        rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + status_h }, radiusX: 12.0, radiusY: 12.0 }, brush, 1.0, None);
+
         if allowed {
             self.draw_text(rt, "Izin Notifikasi Windows Aktif", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_ACCENT_EMERALD);
             self.draw_text(rt, "UserNotificationListener terhubung dan siap menangkap notifikasi aplikasi.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 16.0, bottom: y + 54.0 }, brush, DASH_INK_SECONDARY);
         } else {
-            self.draw_text(rt, "Sparse Package Belum Terdaftar", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 160.0, bottom: y + 34.0 }, brush, DASH_WARN_TEXT);
+            self.draw_text(rt, "Sparse Package Belum Terdaftar", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_WARN_TEXT);
             self.draw_text(
                 rt,
-                "Jalankan packaging/register-sparse-package.ps1 lalu buka ulang Lily-Land agar notifikasi aplikasi bisa tampil.",
+                "Aktifkan Developer Mode di Windows Settings, lalu klik Daftar Sekarang untuk menjalankan registrasi otomatis (Daftar-Notifikasi.cmd).",
                 &self.fmt_row_sub_wrap,
-                D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 156.0, bottom: y + 78.0 },
+                D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 16.0, bottom: y + 72.0 },
                 brush,
                 DASH_WARN_TEXT,
             );
-            let pkg_btn = D2D_RECT_F { left: x + w - 144.0, top: y + 28.0, right: x + w - 16.0, bottom: y + 58.0 };
-            self.draw_button_pill(rt, brush, pkg_btn, "Buka Folder Paket", false, DashAction::OpenPackagingFolder);
+            let btn_y = y + 74.0;
+            self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 16.0, top: btn_y, right: x + 156.0, bottom: btn_y + 28.0 }, "Daftar Sekarang", true, DashAction::RunSparseRegister);
+            self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 166.0, top: btn_y, right: x + 296.0, bottom: btn_y + 28.0 }, "Developer Mode", false, DashAction::OpenDeveloperSettings);
+            self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 306.0, top: btn_y, right: x + 420.0, bottom: btn_y + 28.0 }, "Folder Paket", false, DashAction::OpenPackagingFolder);
         }
         y += status_h + 14.0;
 
-        // Toggles + duration.
         let card_h = 160.0;
         self.draw_card_box(rt, brush, x, y, w, card_h);
         self.draw_toggle_row(rt, brush, x, y, w, 53.0, "Aktifkan Notifikasi Windows", "Tampilkan banner singkat di Dynamic Island saat ada pesan baru", self.snapshot.config.notifications.enabled, DashAction::ToggleNotificationsEnabled);
@@ -1727,31 +1356,23 @@ impl DashboardState {
         self.draw_segmented_row(rt, brush, x, y + 106.0, w, 54.0, "Durasi Banner", "Lama tampilan sebelum kembali ke musik atau standby", &dur_actions, active_dur);
         y += card_h + 14.0;
 
-        // Ignored notification apps card.
         let ign_h = 98.0;
         self.draw_card_box(rt, brush, x, y, w, ign_h);
         self.draw_text(rt, "Filter Aplikasi Notifikasi yang Diabaikan", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 32.0 }, brush, DASH_INK);
         self.draw_text(rt, "Pisahkan dengan koma, contoh: Microsoft.Windows.Photos", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 32.0, right: x + w - 16.0, bottom: y + 50.0 }, brush, DASH_INK_SECONDARY);
-        let edit_box = D2D_RECT_F { left: x + 16.0, top: y + 56.0, right: x + w - 134.0, bottom: y + 84.0 };
-        self.draw_input_frame(rt, brush, edit_box);
-        edits.push((self.h_notif_ignore, inset(edit_box, 8.0, 5.0)));
 
-        let save_btn = D2D_RECT_F { left: x + w - 122.0, top: y + 56.0, right: x + w - 16.0, bottom: y + 84.0 };
+        let edit_box = D2D_RECT_F { left: x + 16.0, top: y + 56.0, right: x + w - 134.0, bottom: y + 86.0 };
+        let val = self.notif_ignore_text.clone();
+        self.draw_text_input(rt, brush, edit_box, InputField::NotifIgnore, &val, "Contoh: Photos, Snipping Tool");
+
+        let save_btn = D2D_RECT_F { left: x + w - 122.0, top: y + 56.0, right: x + w - 16.0, bottom: y + 86.0 };
         self.draw_button_pill(rt, brush, save_btn, "Simpan Filter", true, DashAction::SaveNotifIgnore);
         y += ign_h + 12.0;
 
-        y = self.draw_status_note(rt, brush, x, y, w);
-        y
+        self.draw_status_note(rt, brush, x, y, w)
     }
 
-    unsafe fn draw_page_guide(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        x: f32,
-        mut y: f32,
-        w: f32,
-    ) -> f32 {
+    unsafe fn draw_page_guide(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
         self.draw_heading(rt, brush, "Panduan", x, y, w);
         y += 42.0;
 
@@ -1774,71 +1395,57 @@ impl DashboardState {
         self.draw_text(rt, "Perubahan pada config.toml akan dimuat ulang otomatis.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 160.0, bottom: y + 54.0 }, brush, DASH_INK_SECONDARY);
         let open_btn = D2D_RECT_F { left: x + w - 148.0, top: y + 19.0, right: x + w - 16.0, bottom: y + 47.0 };
         self.draw_button_pill(rt, brush, open_btn, "Buka config.toml", false, DashAction::OpenConfigFile);
-        y += cfg_card_h + 12.0;
-        y
+        y + cfg_card_h + 12.0
+    }
+
+    unsafe fn draw_text_input(
+        &mut self,
+        rt: &ID2D1RenderTarget,
+        brush: &ID2D1SolidColorBrush,
+        rect: D2D_RECT_F,
+        field: InputField,
+        value: &str,
+        placeholder: &str,
+    ) {
+        let focused = self.active_input == Some(field);
+        let rr = D2D1_ROUNDED_RECT { rect, radiusX: 8.0, radiusY: 8.0 };
+        brush.SetColor(&color(DASH_CARD, 1.0));
+        rt.FillRoundedRectangle(&rr, brush);
+        brush.SetColor(&color(if focused { DASH_ACCENT_EMERALD } else { DASH_CONTROL_BORDER }, 1.0));
+        rt.DrawRoundedRectangle(&rr, brush, if focused { 2.0 } else { 1.0 }, None);
+
+        let text_rect = inset(rect, 10.0, 0.0);
+        if value.is_empty() && !focused {
+            self.draw_text(rt, placeholder, &self.fmt_row_sub, text_rect, brush, DASH_INK_MUTED);
+        } else {
+            let shown = if focused { format!("{value}|") } else { value.to_string() };
+            self.draw_text(rt, &shown, &self.fmt_row_sub, text_rect, brush, DASH_INK);
+        }
+
+        self.hits.push(HitItem {
+            rect,
+            action: DashAction::FocusInput(field),
+            is_sidebar: false,
+            is_text: true,
+        });
     }
 
     unsafe fn draw_heading(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, text: &str, x: f32, y: f32, w: f32) {
-        self.draw_text(
-            rt,
-            text,
-            &self.fmt_title,
-            D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 34.0 },
-            brush,
-            DASH_INK,
-        );
+        self.draw_text(rt, text, &self.fmt_title, D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 34.0 }, brush, DASH_INK);
     }
 
     unsafe fn draw_card_box(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32, h: f32) {
-        let rr = D2D1_ROUNDED_RECT {
-            rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
-            radiusX: 12.0,
-            radiusY: 12.0,
-        };
+        let rr = D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }, radiusX: 12.0, radiusY: 12.0 };
         brush.SetColor(&color(DASH_CARD, 1.0));
         rt.FillRoundedRectangle(&rr, brush);
         brush.SetColor(&color(DASH_BORDER, 1.0));
         rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
     }
 
-    unsafe fn draw_input_frame(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, r: D2D_RECT_F) {
-        let rr = D2D1_ROUNDED_RECT { rect: r, radiusX: 8.0, radiusY: 8.0 };
-        brush.SetColor(&color(DASH_CARD, 1.0));
-        rt.FillRoundedRectangle(&rr, brush);
-        brush.SetColor(&color(DASH_CONTROL_BORDER, 1.0));
-        rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
-    }
-
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_toggle_row(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        title: &str,
-        sub: &str,
-        on: bool,
-        action: DashAction,
-    ) {
-        self.draw_text(
-            rt,
-            title,
-            &self.fmt_row_title,
-            D2D_RECT_F { left: x + 16.0, top: y + 8.0, right: x + w - 72.0, bottom: y + 29.0 },
-            brush,
-            DASH_INK,
-        );
-        self.draw_text(
-            rt,
-            sub,
-            &self.fmt_row_sub,
-            D2D_RECT_F { left: x + 16.0, top: y + 27.0, right: x + w - 72.0, bottom: y + h - 8.0 },
-            brush,
-            DASH_INK_SECONDARY,
-        );
+    unsafe fn draw_toggle_row(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32, h: f32, title: &str, sub: &str, on: bool, action: DashAction) {
+        self.draw_text(rt, title, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 8.0, right: x + w - 72.0, bottom: y + 29.0 }, brush, DASH_INK);
+        self.draw_text(rt, sub, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 27.0, right: x + w - 72.0, bottom: y + h - 8.0 }, brush, DASH_INK_SECONDARY);
 
         let tw = 40.0;
         let th = 22.0;
@@ -1860,48 +1467,17 @@ impl DashboardState {
             brush.SetColor(&color(DASH_INK_SECONDARY, 1.0));
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: tx + 11.0, y: ty + 11.0 }, radiusX: 6.5, radiusY: 6.5 }, brush);
         }
-
-        self.hits.push(HitItem {
-            rect: D2D_RECT_F { left: tx - 8.0, top: y + 4.0, right: x + w - 8.0, bottom: y + h - 4.0 },
-            action,
-            is_sidebar: false,
-        });
+        self.hits.push(HitItem { rect: D2D_RECT_F { left: tx - 8.0, top: y + 4.0, right: x + w - 8.0, bottom: y + h - 4.0 }, action, is_sidebar: false, is_text: false });
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_segmented_row(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        title: &str,
-        sub: &str,
-        options: &[(&str, DashAction)],
-        active_idx: usize,
-    ) {
+    unsafe fn draw_segmented_row(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32, h: f32, title: &str, sub: &str, options: &[(&str, DashAction)], active_idx: usize) {
         let seg_w = 220.0;
         let seg_h = 30.0;
         let sx = x + w - 16.0 - seg_w;
         let sy = y + (h - seg_h) * 0.5;
-        self.draw_text(
-            rt,
-            title,
-            &self.fmt_row_title,
-            D2D_RECT_F { left: x + 16.0, top: y + 8.0, right: sx - 12.0, bottom: y + 29.0 },
-            brush,
-            DASH_INK,
-        );
-        self.draw_text(
-            rt,
-            sub,
-            &self.fmt_row_sub,
-            D2D_RECT_F { left: x + 16.0, top: y + 28.0, right: sx - 12.0, bottom: y + h - 8.0 },
-            brush,
-            DASH_INK_SECONDARY,
-        );
+        self.draw_text(rt, title, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 8.0, right: sx - 12.0, bottom: y + 29.0 }, brush, DASH_INK);
+        self.draw_text(rt, sub, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 28.0, right: sx - 12.0, bottom: y + h - 8.0 }, brush, DASH_INK_SECONDARY);
 
         let track = D2D_RECT_F { left: sx, top: sy, right: sx + seg_w, bottom: sy + seg_h };
         brush.SetColor(&color(DASH_SIDEBAR, 1.0));
@@ -1910,12 +1486,7 @@ impl DashboardState {
         let n = options.len().max(1) as f32;
         let cell_w = (seg_w - 6.0) / n;
         for (i, (lbl, act)) in options.iter().enumerate() {
-            let r = D2D_RECT_F {
-                left: sx + 3.0 + i as f32 * cell_w,
-                top: sy + 3.0,
-                right: sx + 3.0 + (i + 1) as f32 * cell_w,
-                bottom: sy + seg_h - 3.0,
-            };
+            let r = D2D_RECT_F { left: sx + 3.0 + i as f32 * cell_w, top: sy + 3.0, right: sx + 3.0 + (i + 1) as f32 * cell_w, bottom: sy + seg_h - 3.0 };
             let is_act = i == active_idx;
             if is_act {
                 brush.SetColor(&color(DASH_CARD, 1.0));
@@ -1923,27 +1494,12 @@ impl DashboardState {
                 brush.SetColor(&color(DASH_BORDER, 1.0));
                 rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: 6.0, radiusY: 6.0 }, brush, 1.0, None);
             }
-            self.draw_text(
-                rt,
-                lbl,
-                &self.fmt_small_center,
-                r,
-                brush,
-                if is_act { DASH_INK } else { DASH_INK_SECONDARY },
-            );
-            self.hits.push(HitItem { rect: r, action: act.clone(), is_sidebar: false });
+            self.draw_text(rt, lbl, &self.fmt_small_center, r, brush, if is_act { DASH_INK } else { DASH_INK_SECONDARY });
+            self.hits.push(HitItem { rect: r, action: act.clone(), is_sidebar: false, is_text: false });
         }
     }
 
-    unsafe fn draw_button_pill(
-        &mut self,
-        rt: &ID2D1RenderTarget,
-        brush: &ID2D1SolidColorBrush,
-        rect: D2D_RECT_F,
-        label: &str,
-        primary: bool,
-        action: DashAction,
-    ) {
+    unsafe fn draw_button_pill(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, rect: D2D_RECT_F, label: &str, primary: bool, action: DashAction) {
         let rr = D2D1_ROUNDED_RECT { rect, radiusX: 8.0, radiusY: 8.0 };
         brush.SetColor(&color(if primary { DASH_INK } else { DASH_CARD }, 1.0));
         rt.FillRoundedRectangle(&rr, brush);
@@ -1951,62 +1507,29 @@ impl DashboardState {
             brush.SetColor(&color(DASH_CONTROL_BORDER, 1.0));
             rt.DrawRoundedRectangle(&rr, brush, 1.0, None);
         }
-        self.draw_text(
-            rt,
-            label,
-            &self.fmt_btn_center,
-            rect,
-            brush,
-            if primary { DASH_INK_ON_DARK } else { DASH_INK },
-        );
-        self.hits.push(HitItem { rect, action, is_sidebar: false });
+        self.draw_text(rt, label, &self.fmt_btn_center, rect, brush, if primary { DASH_INK_ON_DARK } else { DASH_INK });
+        self.hits.push(HitItem { rect, action, is_sidebar: false, is_text: false });
     }
 
     unsafe fn draw_status_note(&self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32) -> f32 {
         if let Some((msg, is_err)) = &self.status_note {
-            self.draw_text(
-                rt,
-                msg,
-                &self.fmt_meta,
-                D2D_RECT_F { left: x + 4.0, top: y, right: x + w, bottom: y + 22.0 },
-                brush,
-                if *is_err { DASH_ERROR_TEXT } else { DASH_ACCENT_EMERALD },
-            );
+            self.draw_text(rt, msg, &self.fmt_meta, D2D_RECT_F { left: x + 4.0, top: y, right: x + w, bottom: y + 22.0 }, brush, if *is_err { DASH_ERROR_TEXT } else { DASH_ACCENT_EMERALD });
             return y + 24.0;
         }
         y
     }
 
-    unsafe fn draw_text(
-        &self,
-        rt: &ID2D1RenderTarget,
-        text: &str,
-        fmt: &IDWriteTextFormat,
-        rect: D2D_RECT_F,
-        brush: &ID2D1SolidColorBrush,
-        hex: u32,
-    ) {
+    unsafe fn draw_text(&self, rt: &ID2D1RenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush, hex: u32) {
         let w: Vec<u16> = text.encode_utf16().collect();
         brush.SetColor(&color(hex, 1.0));
         rt.DrawText(&w, fmt, &rect, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP, Default::default());
     }
 
-    unsafe fn draw_tabular_text(
-        &self,
-        rt: &ID2D1RenderTarget,
-        text: &str,
-        fmt: &IDWriteTextFormat,
-        rect: D2D_RECT_F,
-        brush: &ID2D1SolidColorBrush,
-        hex: u32,
-    ) {
+    unsafe fn draw_tabular_text(&self, rt: &ID2D1RenderTarget, text: &str, fmt: &IDWriteTextFormat, rect: D2D_RECT_F, brush: &ID2D1SolidColorBrush, hex: u32) {
         let w: Vec<u16> = text.encode_utf16().collect();
         if let Ok(layout) = self.dwrite_factory.CreateTextLayout(&w, fmt, (rect.right - rect.left).max(1.0), (rect.bottom - rect.top).max(1.0)) {
             if let Ok(typo) = self.dwrite_factory.CreateTypography() {
-                let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE {
-                    nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-                    parameter: 1,
-                });
+                let _ = typo.AddFontFeature(DWRITE_FONT_FEATURE { nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, parameter: 1 });
                 let _ = layout.SetTypography(&typo, DWRITE_TEXT_RANGE { startPosition: 0, length: w.len() as u32 });
             }
             brush.SetColor(&color(hex, 1.0));
@@ -2017,27 +1540,11 @@ impl DashboardState {
     }
 }
 
-unsafe fn draw_nav_icon(
-    rt: &ID2D1RenderTarget,
-    page: DashPage,
-    x: f32,
-    cy: f32,
-    brush: &ID2D1SolidColorBrush,
-    hex: u32,
-) {
+unsafe fn draw_nav_icon(rt: &ID2D1RenderTarget, page: DashPage, x: f32, cy: f32, brush: &ID2D1SolidColorBrush, hex: u32) {
     brush.SetColor(&color(hex, 1.0));
     match page {
         DashPage::DynamicIsland => {
-            rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: x, top: cy - 4.5, right: x + 15.0, bottom: cy + 4.5 },
-                    radiusX: 4.5,
-                    radiusY: 4.5,
-                },
-                brush,
-                1.5,
-                None,
-            );
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 4.5, right: x + 15.0, bottom: cy + 4.5 }, radiusX: 4.5, radiusY: 4.5 }, brush, 1.5, None);
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 4.5, y: cy }, radiusX: 1.4, radiusY: 1.4 }, brush);
         }
         DashPage::MusicLyrics => {
@@ -2053,30 +1560,12 @@ unsafe fn draw_nav_icon(
             rt.DrawLine(D2D_POINT_2F { x: x + 7.5, y: cy }, D2D_POINT_2F { x: x + 10.6, y: cy + 1.5 }, brush, 1.4, None);
         }
         DashPage::Notifications => {
-            rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: x + 2.5, top: cy - 5.5, right: x + 12.5, bottom: cy + 3.5 },
-                    radiusX: 4.5,
-                    radiusY: 4.5,
-                },
-                brush,
-                1.4,
-                None,
-            );
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 2.5, top: cy - 5.5, right: x + 12.5, bottom: cy + 3.5 }, radiusX: 4.5, radiusY: 4.5 }, brush, 1.4, None);
             rt.DrawLine(D2D_POINT_2F { x: x + 1.0, y: cy + 3.5 }, D2D_POINT_2F { x: x + 14.0, y: cy + 3.5 }, brush, 1.4, None);
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 7.5, y: cy + 5.8 }, radiusX: 1.5, radiusY: 1.5 }, brush);
         }
         DashPage::Guide => {
-            rt.DrawRoundedRectangle(
-                &D2D1_ROUNDED_RECT {
-                    rect: D2D_RECT_F { left: x + 2.0, top: cy - 6.5, right: x + 13.0, bottom: cy + 6.5 },
-                    radiusX: 2.0,
-                    radiusY: 2.0,
-                },
-                brush,
-                1.4,
-                None,
-            );
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 2.0, top: cy - 6.5, right: x + 13.0, bottom: cy + 6.5 }, radiusX: 2.0, radiusY: 2.0 }, brush, 1.4, None);
             rt.DrawLine(D2D_POINT_2F { x: x + 4.8, y: cy - 2.5 }, D2D_POINT_2F { x: x + 10.2, y: cy - 2.5 }, brush, 1.2, None);
             rt.DrawLine(D2D_POINT_2F { x: x + 4.8, y: cy + 0.8 }, D2D_POINT_2F { x: x + 10.2, y: cy + 0.8 }, brush, 1.2, None);
             rt.DrawLine(D2D_POINT_2F { x: x + 4.8, y: cy + 4.0 }, D2D_POINT_2F { x: x + 8.5, y: cy + 4.0 }, brush, 1.2, None);
@@ -2085,20 +1574,10 @@ unsafe fn draw_nav_icon(
 }
 
 fn inset(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
-    D2D_RECT_F {
-        left: r.left + dx,
-        top: r.top + dy,
-        right: r.right - dx,
-        bottom: r.bottom - dy,
-    }
+    D2D_RECT_F { left: r.left + dx, top: r.top + dy, right: r.right - dx, bottom: r.bottom - dy }
 }
 
-unsafe extern "system" fn dash_wnd_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_GETMINMAXINFO => {
             let info = &mut *(lparam.0 as *mut MINMAXINFO);
@@ -2130,41 +1609,28 @@ unsafe extern "system" fn dash_wnd_proc(
             });
             return LRESULT(0);
         }
-        WM_CTLCOLOREDIT => {
-            let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut _);
-            windows::Win32::Graphics::Gdi::SetTextColor(
-                hdc,
-                windows::Win32::Foundation::COLORREF(0x00131414),
-            );
-            windows::Win32::Graphics::Gdi::SetBkColor(
-                hdc,
-                windows::Win32::Foundation::COLORREF(0x00FFFFFF),
-            );
-            let brush = DASH_STATE.with(|c| {
-                c.try_borrow()
-                    .ok()
-                    .and_then(|b| b.as_ref().map(|s| s.edit_bg_brush.0 as isize))
-                    .unwrap_or(0)
-            });
-            return LRESULT(brush);
-        }
         WM_SETCURSOR => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             let _ = ScreenToClient(hwnd, &mut pt);
-            let over = DASH_STATE.with(|c| {
-                let Ok(b) = c.try_borrow() else { return false };
-                let Some(s) = b.as_ref() else { return false };
+            let hit_kind = DASH_STATE.with(|c| {
+                let Ok(b) = c.try_borrow() else { return None };
+                let Some(s) = b.as_ref() else { return None };
                 let lx = pt.x as f32 / s.scale;
                 let ly = pt.y as f32 / s.scale;
-                s.hits.iter().any(|h| {
+                s.hits.iter().rev().find(|h| {
                     if !h.is_sidebar && lx <= SIDEBAR_W {
                         return false;
                     }
                     pt_in_rect(lx, ly, h.rect)
-                })
+                }).map(|h| h.is_text)
             });
-            if let Ok(cur) = LoadCursorW(None, if over { IDC_HAND } else { IDC_ARROW }) {
+            let cur_id = match hit_kind {
+                Some(true) => IDC_IBEAM,
+                Some(false) => IDC_HAND,
+                None => IDC_ARROW,
+            };
+            if let Ok(cur) = LoadCursorW(None, cur_id) {
                 SetCursor(cur);
             }
             return LRESULT(1);
@@ -2218,17 +1684,27 @@ unsafe extern "system" fn dash_wnd_proc(
                     if let Some(s) = b.as_mut() {
                         let lx = px / s.scale;
                         let ly = py / s.scale;
-                        let act = s
-                            .hits
-                            .iter()
-                            .rev()
-                            .find(|h| pt_in_rect(lx, ly, h.rect))
-                            .map(|h| h.action.clone());
+                        let act = s.hits.iter().rev().find(|h| pt_in_rect(lx, ly, h.rect)).map(|h| h.action.clone());
                         s.focused_idx = None;
-                        if let Some(a) = act {
-                            s.run_action(a);
-                            s.paint();
+                        match act {
+                            Some(a) => {
+                                let keep_input = matches!(
+                                    a,
+                                    DashAction::FocusInput(_)
+                                        | DashAction::SearchCity
+                                        | DashAction::SaveMediaIgnore
+                                        | DashAction::SaveNotifIgnore
+                                );
+                                if !keep_input {
+                                    s.active_input = None;
+                                }
+                                s.run_action(a);
+                            }
+                            None => {
+                                s.active_input = None;
+                            }
                         }
+                        s.paint();
                     }
                 }
             });
@@ -2246,16 +1722,64 @@ unsafe extern "system" fn dash_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            DASH_STATE.with(|c| {
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(s) = b.as_mut() {
+                        let Some(field) = s.active_input else {
+                            return;
+                        };
+                        if code == 0x16 {
+                            // Ctrl+V paste
+                            if let Some(clip) = read_clipboard_text(hwnd) {
+                                append_sanitized_paste(s.input_buffer_mut(field), &clip);
+                                s.paint();
+                            }
+                            return;
+                        }
+                        if let Some(ch) = char::from_u32(code) {
+                            let submit = apply_input_char(s.input_buffer_mut(field), ch);
+                            if submit {
+                                s.submit_input(field);
+                            }
+                            s.paint();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
             if vk == VK_ESCAPE.0 {
-                let _ = DestroyWindow(hwnd);
+                let consumed = DASH_STATE.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(s) = b.as_mut() {
+                            if s.active_input.take().is_some() {
+                                s.paint();
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if !consumed {
+                    let _ = DestroyWindow(hwnd);
+                }
                 return LRESULT(0);
             }
             DASH_STATE.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(s) = b.as_mut() {
+                        if s.active_input.is_some() {
+                            if vk == VK_TAB.0 {
+                                s.active_input = None;
+                                s.paint();
+                            }
+                            return;
+                        }
                         if vk == VK_TAB.0 && !s.hits.is_empty() {
                             let n = s.hits.len() as isize;
                             let cur = s.focused_idx.map(|i| i as isize).unwrap_or(-1);
@@ -2301,12 +1825,6 @@ unsafe extern "system" fn dash_wnd_proc(
             DASH_STATE.with(|c| {
                 if let Some(mut s) = c.borrow_mut().take() {
                     s.rt = None;
-                    if !s.edit_font.0.is_null() {
-                        let _ = DeleteObject(s.edit_font);
-                    }
-                    if !s.edit_bg_brush.0.is_null() {
-                        let _ = DeleteObject(s.edit_bg_brush);
-                    }
                 }
             });
             return LRESULT(0);
@@ -2323,11 +1841,7 @@ mod tests {
     fn rel_lum(hex: u32) -> f64 {
         let ch = |shift: u32| {
             let c = ((hex >> shift) & 0xFF) as f64 / 255.0;
-            if c <= 0.03928 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
+            if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
         };
         0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0)
     }
@@ -2356,5 +1870,25 @@ mod tests {
         assert!(ratio(DASH_CONTROL_BORDER, DASH_CARD) >= 3.0);
         assert!(ratio(DASH_CONTROL_BORDER, DASH_BG) >= 3.0);
         assert!(ratio(DASH_CONTROL_BORDER, DASH_SIDEBAR) >= 3.0);
+    }
+
+    #[test]
+    fn text_input_handles_typing_backspace_paste_cap_and_enter() {
+        let mut buf = String::new();
+        assert!(!apply_input_char(&mut buf, 'B'));
+        assert!(!apply_input_char(&mut buf, 'a'));
+        assert!(!apply_input_char(&mut buf, 'n'));
+        assert!(!apply_input_char(&mut buf, '\x08'));
+        assert_eq!(buf, "Ba");
+        append_sanitized_paste(&mut buf, "ndung\r\nextra");
+        assert_eq!(buf, "Bandung");
+        assert!(apply_input_char(&mut buf, '\r'));
+
+        let long = "a".repeat(MAX_INPUT_CHARS + 20);
+        buf.clear();
+        append_sanitized_paste(&mut buf, &long);
+        assert_eq!(buf.chars().count(), MAX_INPUT_CHARS);
+        assert!(!apply_input_char(&mut buf, 'z'));
+        assert_eq!(buf.chars().count(), MAX_INPUT_CHARS);
     }
 }
