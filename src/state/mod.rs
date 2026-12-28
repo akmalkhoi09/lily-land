@@ -16,6 +16,7 @@ pub const PRAYER_ALERT_DURATION: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandMode {
+    Slim,
     Standby,
     Preview,
     CompactMusic,
@@ -39,6 +40,11 @@ impl PillGeometry {
 
     pub fn for_mode_and_config(mode: IslandMode, show_date_in_standby: bool) -> Self {
         match mode {
+            IslandMode::Slim => Self {
+                width: 88.0,
+                height: 8.0,
+                corner_radius: 4.0,
+            },
             IslandMode::Standby => Self {
                 width: if show_date_in_standby { 186.0 } else { 112.0 },
                 height: 30.0,
@@ -111,6 +117,7 @@ pub struct IslandState {
     pub config_warning: Option<String>,
     pub visible: bool,
     pub fullscreen: bool,
+    pub slim_context: bool,
     pub hover_active: bool,
     pub expanded: bool,
     pub expanded_at: Instant,
@@ -142,6 +149,7 @@ impl IslandState {
             config_warning,
             visible: true,
             fullscreen: false,
+            slim_context: false,
             hover_active: false,
             expanded: false,
             expanded_at: Instant::now(),
@@ -238,6 +246,18 @@ impl IslandState {
             .map(|s| s.in_countdown)
             .unwrap_or(false);
 
+        if self.hover_active {
+            if playing && in_countdown {
+                return IslandMode::SplitMusicPrayer;
+            }
+            if playing {
+                return IslandMode::CompactMusic;
+            }
+            return IslandMode::Preview;
+        }
+        if self.slim_context && self.config.island.auto_slim_on_maximized {
+            return IslandMode::Slim;
+        }
         if playing && in_countdown {
             return IslandMode::SplitMusicPrayer;
         }
@@ -246,9 +266,6 @@ impl IslandState {
         }
         if in_countdown {
             return IslandMode::SplitMusicPrayer;
-        }
-        if self.hover_active {
-            return IslandMode::Preview;
         }
         IslandMode::Standby
     }
@@ -515,5 +532,54 @@ mod tests {
     fn standby_width_expands_when_date_enabled() {
         assert_eq!(PillGeometry::for_mode_and_config(IslandMode::Standby, false).width, 112.0);
         assert_eq!(PillGeometry::for_mode_and_config(IslandMode::Standby, true).width, 186.0);
+    }
+
+    #[test]
+    fn slim_mode_shrinks_over_browser_and_respects_overrides() {
+        let mut state = make_state();
+        state.media = Some(playing_media());
+        let d = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let now_dt = NaiveDateTime::new(d, NaiveTime::from_hms_opt(10, 0, 0).unwrap());
+        let t0 = Instant::now();
+
+        state.slim_context = true;
+        assert_eq!(state.target_mode(now_dt, t0), IslandMode::Slim);
+        let geom = PillGeometry::for_mode_and_config(IslandMode::Slim, true);
+        assert_eq!(geom.width, 88.0);
+        assert_eq!(geom.height, 8.0);
+
+        state.hover_active = true;
+        assert_eq!(state.target_mode(now_dt, t0), IslandMode::CompactMusic);
+        state.hover_active = false;
+
+        state.push_notification(
+            NotificationItem {
+                id: 7,
+                app_id: "WhatsApp".into(),
+                app_name: "WhatsApp".into(),
+                title: "Info".into(),
+                body: "Pesan baru".into(),
+                received_at: now_dt,
+            },
+            t0,
+        );
+        assert_eq!(state.target_mode(now_dt, t0), IslandMode::NotificationToast);
+        state.dismiss_toast();
+
+        state.prayer_alert = Some(PrayerAlert {
+            name: PrayerName::Dzuhur,
+            time: NaiveTime::from_hms_opt(11, 57, 0).unwrap(),
+            shown_at: t0,
+            dismissed: false,
+        });
+        assert_eq!(state.target_mode(now_dt, t0), IslandMode::PrayerAlert);
+        state.dismiss_prayer_alert();
+
+        state.expanded = true;
+        assert_eq!(state.target_mode(now_dt, t0), IslandMode::Expanded(ExpandedTab::Music));
+        state.expanded = false;
+
+        state.config.island.auto_slim_on_maximized = false;
+        assert_eq!(state.target_mode(now_dt, t0), IslandMode::CompactMusic);
     }
 }

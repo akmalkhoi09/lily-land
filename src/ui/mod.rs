@@ -64,6 +64,7 @@ pub struct AppController {
     last_pill_rect: D2D_RECT_F,
     last_pill_radius: f32,
     last_rgn_key: Option<(i32, i32, i32, i32, i32, bool)>,
+    last_window_y: i32,
     last_hits: Vec<HitRegion>,
     last_frame_at: Instant,
     anim_timer_running: bool,
@@ -227,6 +228,30 @@ impl AppController {
             self.window_shown = true;
         }
 
+        let flush_top = self.state.config.island.style == IslandStyle::FlushNotch
+            || self.state.current_mode == IslandMode::Slim;
+        let want_y = if flush_top {
+            0
+        } else {
+            self.state.config.island.top_offset_px
+        };
+        if want_y != self.last_window_y {
+            unsafe {
+                let sw = GetSystemMetrics(SM_CXSCREEN);
+                let x = (sw - MAX_WINDOW_WIDTH) / 2;
+                let _ = SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    want_y,
+                    MAX_WINDOW_WIDTH,
+                    MAX_WINDOW_HEIGHT,
+                    SWP_NOACTIVATE,
+                );
+            }
+            self.last_window_y = want_y;
+        }
+
         self.dcomp.begin_draw();
         let out = self.renderer.render(
             &self.dcomp.d2d_ctx,
@@ -241,8 +266,7 @@ impl AppController {
         self.last_pill_radius = out.corner_radius;
         self.last_hits = out.hits;
 
-        let is_notch = self.state.config.island.style == IslandStyle::FlushNotch;
-        let rgn_key = pill_region_key(out.pill_rect, out.corner_radius, is_notch);
+        let rgn_key = pill_region_key(out.pill_rect, out.corner_radius, flush_top);
         if self.last_rgn_key != Some(rgn_key) {
             apply_pill_window_region(self.hwnd, rgn_key);
             self.last_rgn_key = Some(rgn_key);
@@ -268,13 +292,16 @@ impl AppController {
         self.smtc_svc.update_ignored_apps(cfg.media.ignored_apps.clone());
         self.notif_svc.update_ignored_apps(cfg.notifications.ignored_apps.clone());
 
-        let top_offset = if cfg.island.style == IslandStyle::FlushNotch {
+        let top_offset = if cfg.island.style == IslandStyle::FlushNotch
+            || self.state.current_mode == IslandMode::Slim
+        {
             0
         } else {
             cfg.island.top_offset_px
         };
         self.state.config = cfg;
         self.state.config_warning = warn;
+        self.last_window_y = top_offset;
 
         unsafe {
             let sw = GetSystemMetrics(SM_CXSCREEN);
@@ -438,6 +465,10 @@ impl AppController {
                     }
                     dirty = true;
                 }
+                AppEvent::SlimContextChanged(slim) => {
+                    self.state.slim_context = slim;
+                    dirty = true;
+                }
                 AppEvent::ToggleIslandExpand => {
                     self.dispatch_action(UiAction::ToggleExpand);
                 }
@@ -538,6 +569,7 @@ pub fn run_app(
         last_pill_rect: D2D_RECT_F::default(),
         last_pill_radius: 15.0,
         last_rgn_key: None,
+        last_window_y: y,
         last_hits: Vec::new(),
         last_frame_at: Instant::now(),
         anim_timer_running: false,
@@ -679,7 +711,12 @@ unsafe extern "system" fn island_wnd_proc(
                             && ctrl.state.config.island.hover_delay_ms > 0
                         {
                             ctrl.hover_timer_armed = true;
-                            let delay = ctrl.state.config.island.hover_delay_ms.max(50) as u32;
+                            let base_delay = ctrl.state.config.island.hover_delay_ms.max(50);
+                            let delay = if ctrl.state.current_mode == IslandMode::Slim {
+                                base_delay.min(120) as u32
+                            } else {
+                                base_delay as u32
+                            };
                             SetTimer(hwnd, TIMER_HOVER, delay, None);
                         }
                     }

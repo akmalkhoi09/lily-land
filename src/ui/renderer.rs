@@ -233,12 +233,13 @@ impl IslandRenderer {
         let now_local = Local::now();
         let now_dt = now_local.naive_local();
         let is_notch = state.config.island.style == IslandStyle::FlushNotch;
-        let pill_w = state.width_spring.value.max(96.0).min(win_w - 8.0);
-        let pill_h = state.height_spring.value.max(28.0);
-        let radius = state.radius_spring.value.min(pill_h * 0.5).max(8.0);
+        let flush_top = is_notch || state.current_mode == IslandMode::Slim;
+        let pill_w = state.width_spring.value.max(72.0).min(win_w - 8.0);
+        let pill_h = state.height_spring.value.max(8.0);
+        let radius = state.radius_spring.value.min(pill_h * 0.5).max(4.0);
 
         let left = (win_w - pill_w) * 0.5;
-        let top = if is_notch { 0.0 } else { 2.0 };
+        let top = if flush_top { 0.0 } else { 2.0 };
         let pill_rect = D2D_RECT_F {
             left,
             top,
@@ -266,7 +267,7 @@ impl IslandRenderer {
                 BORDER_HAIRLINE
             };
 
-            if is_notch {
+            if flush_top {
                 draw_flush_notch(ctx, d2d_factory, pill_rect, radius, &brush, border_hex);
             } else {
                 let rr = D2D1_ROUNDED_RECT {
@@ -280,6 +281,36 @@ impl IslandRenderer {
             }
 
             match state.current_mode {
+                IslandMode::Slim => {
+                    let bar_w = 28.0;
+                    let bar_h = 2.5;
+                    let cx = (pill_rect.left + pill_rect.right) * 0.5;
+                    let cy = (pill_rect.top + pill_rect.bottom) * 0.5;
+                    let ind_hex = if state.has_live_indicator(now_dt) {
+                        ACCENT_EMERALD
+                    } else {
+                        BORDER_CONTROL
+                    };
+                    brush.SetColor(&color(ind_hex, 1.0));
+                    ctx.FillRoundedRectangle(
+                        &D2D1_ROUNDED_RECT {
+                            rect: D2D_RECT_F {
+                                left: cx - bar_w * 0.5,
+                                top: cy - bar_h * 0.5,
+                                right: cx + bar_w * 0.5,
+                                bottom: cy + bar_h * 0.5,
+                            },
+                            radiusX: 1.25,
+                            radiusY: 1.25,
+                        },
+                        &brush,
+                    );
+                    hits.push(HitRegion {
+                        rect: pill_rect,
+                        action: UiAction::ToggleExpand,
+                        is_interactive: true,
+                    });
+                }
                 IslandMode::Standby => {
                     let clock = if state.config.island.show_date_in_standby {
                         format!("{}  {}", format_short_id_date(now_local), now_local.format("%H:%M"))

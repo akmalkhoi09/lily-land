@@ -87,6 +87,7 @@ pub enum AppEvent {
     NotificationAccessChanged(NotificationAccessState),
     NotificationReceived(NotificationItem),
     FullscreenChanged(bool),
+    SlimContextChanged(bool),
     ToggleIslandExpand,
     RefreshNotificationAccess,
 }

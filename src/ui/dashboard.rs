@@ -147,6 +147,7 @@ enum DashAction {
     ToggleStandbyDate,
     ToggleHideFullscreen,
     TogglePrayerFullscreen,
+    ToggleAutoSlim,
     ToggleNotificationsEnabled,
     ToggleAutoStart,
     SetHoverDelay(u64),
@@ -378,7 +379,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let w = 940;
-    let h = 710;
+    let h = 734;
     let x = ((sw - w) / 2).max(20);
     let y = ((sh - h) / 2).max(20);
     let title = wide("Lily-Land");
@@ -690,6 +691,11 @@ impl DashboardState {
             DashAction::TogglePrayerFullscreen => {
                 self.snapshot.config.island.prayer_override_fullscreen =
                     !self.snapshot.config.island.prayer_override_fullscreen;
+                self.persist_config(None);
+            }
+            DashAction::ToggleAutoSlim => {
+                self.snapshot.config.island.auto_slim_on_maximized =
+                    !self.snapshot.config.island.auto_slim_on_maximized;
                 self.persist_config(None);
             }
             DashAction::ToggleNotificationsEnabled => {
@@ -1099,10 +1105,11 @@ impl DashboardState {
             ("Tanggal di Jam Standby", "Tampilkan hari dan tanggal singkat di samping jam saat idle", cfg.island.show_date_in_standby, DashAction::ToggleStandbyDate),
             ("Sembunyi saat Fullscreen", "Otomatis hilang saat game atau video layar penuh", cfg.island.hide_in_fullscreen, DashAction::ToggleHideFullscreen),
             ("Pengingat Sholat saat Fullscreen", "Tetap tampil singkat ketika masuk waktu sholat", cfg.island.prayer_override_fullscreen, DashAction::TogglePrayerFullscreen),
+            ("Mengecil Otomatis", "Jadi strip tipis saat browser atau jendela maximized aktif", cfg.island.auto_slim_on_maximized, DashAction::ToggleAutoSlim),
             ("Notifikasi Windows di Island", "Tangkap banner dari WhatsApp, Discord, dan aplikasi lain", cfg.notifications.enabled, DashAction::ToggleNotificationsEnabled),
             ("Jalankan saat Windows Nyala", "Aktif otomatis di tray saat masuk Windows", cfg.general.auto_start, DashAction::ToggleAutoStart),
         ];
-        let row_h = 48.0;
+        let row_h = 45.0;
         let group_h = row_h * rows.len() as f32;
         self.draw_card_box(rt, brush, x, y, w, group_h);
         for (i, (title, sub, on, action)) in rows.into_iter().enumerate() {
