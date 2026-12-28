@@ -102,6 +102,27 @@ impl Drop for TrayIcon {
 }
 
 pub fn create_simple_tray_icon() -> HICON {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR};
+
+    unsafe {
+        if let Ok(hmod) = GetModuleHandleW(None) {
+            // Load without LR_SHARED so callers calling DestroyIcon own the handle safely.
+            if let Ok(handle) = LoadImageW(
+                hmod,
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                32,
+                32,
+                LR_DEFAULTCOLOR,
+            ) {
+                if !handle.0.is_null() {
+                    return HICON(handle.0);
+                }
+            }
+        }
+    }
+
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, DeleteObject,
     };
