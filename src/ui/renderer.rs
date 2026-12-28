@@ -8,7 +8,7 @@ use crate::services::lyrics::{active_line_index, LyricsState};
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::{format_countdown, PrayerName};
 use crate::services::weather::{WeatherIcon, WeatherState};
-use crate::state::{IslandMode, IslandState, PrayerLoadState};
+use crate::state::{FocusPhase, IslandMode, IslandState, PrayerLoadState};
 use chrono::{Datelike, Local, Timelike, Weekday};
 use std::time::Instant;
 use windows::core::PCWSTR;
@@ -241,6 +241,8 @@ impl IslandRenderer {
 
             let border_hex = if state.current_mode == IslandMode::PrayerAlert {
                 ACCENT_AMBER
+            } else if state.current_mode == IslandMode::FocusAlert {
+                ACCENT_EMERALD
             } else {
                 BORDER_HAIRLINE
             };
@@ -256,7 +258,12 @@ impl IslandRenderer {
 
             match state.current_mode {
                 IslandMode::Slim => {
-                    let clock = now_local.format("%H:%M").to_string();
+                    let focus_run = state.focus.is_running();
+                    let clock = if focus_run {
+                        state.focus.format_mmss()
+                    } else {
+                        now_local.format("%H:%M").to_string()
+                    };
                     let live = state.has_live_indicator(now_dt);
                     if live {
                         brush.SetColor(&color(ACCENT_EMERALD, 1.0));
@@ -275,11 +282,16 @@ impl IslandRenderer {
                         right: pill_rect.right - 4.0,
                         bottom: pill_rect.bottom,
                     };
-                    self.draw_tabular_text(ctx, dw, &clock, &self.fmt_slim, tr, &brush, TEXT_PRIMARY);
+                    self.draw_tabular_text(ctx, dw, &clock, &self.fmt_slim, tr, &brush, if focus_run { ACCENT_EMERALD } else { TEXT_PRIMARY });
                     hits.push(HitRegion { rect: pill_rect, action: UiAction::ToggleExpand, is_interactive: true });
                 }
                 IslandMode::Standby => {
-                    let clock = if state.config.island.show_date_in_standby {
+                    let focus_run = state.focus.is_running();
+                    let clock = if focus_run && state.config.island.show_date_in_standby {
+                        format!("{}  {}  {}", state.focus.format_mmss(), format_short_id_date(now_local), now_local.format("%H:%M"))
+                    } else if focus_run {
+                        format!("{}  {}", state.focus.format_mmss(), now_local.format("%H:%M"))
+                    } else if state.config.island.show_date_in_standby {
                         format!("{}  {}", format_short_id_date(now_local), now_local.format("%H:%M"))
                     } else {
                         now_local.format("%H:%M").to_string()
@@ -359,6 +371,16 @@ impl IslandRenderer {
                         self.draw_button(ctx, btn, "Tutup", true, state.focused_control_index == Some(0), &brush);
                         hits.push(HitRegion { rect: btn, action: UiAction::DismissPrayerAlert, is_interactive: true });
                     }
+                }
+                IslandMode::FocusAlert => {
+                    let heading = format!("Sesi fokus selesai ({}m)", state.focus.preset_minutes);
+                    brush.SetColor(&color(ACCENT_EMERALD, 1.0));
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: pill_rect.left + 22.0, y: (pill_rect.top + pill_rect.bottom) * 0.5 }, radiusX: 5.0, radiusY: 5.0 }, &brush);
+                    self.draw_text(ctx, &heading, &self.fmt_heading, D2D_RECT_F { left: pill_rect.left + 36.0, top: pill_rect.top + 8.0, right: pill_rect.right - 78.0, bottom: pill_rect.top + 30.0 }, &brush, TEXT_PRIMARY);
+                    self.draw_text(ctx, "Istirahat sejenak sebelum sesi berikutnya.", &self.fmt_meta, D2D_RECT_F { left: pill_rect.left + 36.0, top: pill_rect.top + 29.0, right: pill_rect.right - 78.0, bottom: pill_rect.bottom - 8.0 }, &brush, TEXT_SECONDARY);
+                    let btn = D2D_RECT_F { left: pill_rect.right - 72.0, top: pill_rect.top + 14.0, right: pill_rect.right - 14.0, bottom: pill_rect.bottom - 14.0 };
+                    self.draw_button(ctx, btn, "Tutup", true, state.focused_control_index == Some(0), &brush);
+                    hits.push(HitRegion { rect: btn, action: UiAction::DismissFocusAlert, is_interactive: true });
                 }
                 IslandMode::NotificationToast => {
                     if let Some(toast) = &state.active_toast {
@@ -487,6 +509,7 @@ impl IslandRenderer {
             ExpandedTab::Music => self.draw_music_tab(ctx, dw, body, state, art_bmp, now, hits, brush),
             ExpandedTab::Calendar => self.draw_calendar_tab(ctx, dw, body, state, now_dt, hits, brush),
             ExpandedTab::Prayer => self.draw_prayer_tab(ctx, factory, dw, body, state, now, now_dt, reduced_motion, brush),
+            ExpandedTab::Focus => self.draw_focus_tab(ctx, dw, body, state, hits, brush),
             ExpandedTab::Weather => self.draw_weather_tab(ctx, dw, body, state, hits, brush),
             ExpandedTab::Notifications => self.draw_notifications_tab(ctx, body, state, hits, brush),
             ExpandedTab::Controls => self.draw_controls_tab(ctx, dw, body, state, hits, sliders, brush),
@@ -514,15 +537,15 @@ impl IslandRenderer {
         for (i, t) in tabs.iter().enumerate() {
             let active = *t == tab;
             let focused = state.focused_control_index == Some(i);
-            let iw = if active { 86.0 } else { 32.0 };
+            let iw = if active { 82.0 } else { 30.0 };
             let ir = D2D_RECT_F { left: x, top: item_y, right: x + iw, bottom: item_y + item_h };
             if active {
                 brush.SetColor(&color(SURFACE_ACTIVE_PILL, 1.0));
                 ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ir, radiusX: 13.0, radiusY: 13.0 }, brush);
                 brush.SetColor(&color(ACCENT_EMERALD, 0.7));
                 ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ir, radiusX: 13.0, radiusY: 13.0 }, brush, 1.0, None);
-                draw_tab_icon(ctx, *t, ir.left + 14.0, (ir.top + ir.bottom) * 0.5, brush, ACCENT_EMERALD);
-                self.draw_text(ctx, t.label(), &self.fmt_tiny_left, D2D_RECT_F { left: ir.left + 26.0, top: ir.top, right: ir.right - 6.0, bottom: ir.bottom }, brush, TEXT_PRIMARY);
+                draw_tab_icon(ctx, *t, ir.left + 13.5, (ir.top + ir.bottom) * 0.5, brush, ACCENT_EMERALD);
+                self.draw_text(ctx, t.label(), &self.fmt_tiny_left, D2D_RECT_F { left: ir.left + 25.0, top: ir.top, right: ir.right - 5.0, bottom: ir.bottom }, brush, TEXT_PRIMARY);
             } else {
                 draw_tab_icon(ctx, *t, (ir.left + ir.right) * 0.5, (ir.top + ir.bottom) * 0.5, brush, TEXT_SECONDARY);
             }
@@ -531,7 +554,7 @@ impl IslandRenderer {
                 ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ir, radiusX: 13.0, radiusY: 13.0 }, brush, 2.0, None);
             }
             hits.push(HitRegion { rect: ir, action: UiAction::SwitchTab(*t), is_interactive: true });
-            x += iw + 4.0;
+            x += iw + 3.0;
         }
 
         // Right-side Settings gear & Close X icons.
@@ -734,13 +757,24 @@ impl IslandRenderer {
                 TEXT_PRIMARY
             };
             self.draw_tabular_text(ctx, dw, &cell.day.to_string(), &self.fmt_tiny_center, cr, brush, col_hex);
+            if state.tasks.has_pending_tasks(cell.date) {
+                brush.SetColor(&color(if cell.is_today && is_selected { TEXT_ON_ACCENT } else { ACCENT_EMERALD }, 1.0));
+                ctx.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: D2D_POINT_2F { x: center.x, y: cr.bottom - 1.6 },
+                        radiusX: 1.7,
+                        radiusY: 1.7,
+                    },
+                    brush,
+                );
+            }
             hits.push(HitRegion { rect: cr, action: UiAction::CalendarSelectDate(cell.date), is_interactive: true });
         }
 
-        // Right summary panel.
+        // Right summary & task panel.
         let div_x = body.left + left_w + 14.0;
         brush.SetColor(&color(BORDER_HAIRLINE, 1.0));
-        ctx.DrawLine(D2D_POINT_2F { x: div_x, y: body.top + 30.0 }, D2D_POINT_2F { x: div_x, y: body.bottom - 4.0 }, brush, 1.0, None);
+        ctx.DrawLine(D2D_POINT_2F { x: div_x, y: body.top + 30.0 }, D2D_POINT_2F { x: div_x, y: body.bottom - 2.0 }, brush, 1.0, None);
 
         let rx = div_x + 14.0;
         let rw = (body.right - rx).max(80.0);
@@ -750,49 +784,97 @@ impl IslandRenderer {
         } else {
             format!("{}, {} {}", id_weekday_short(sel.weekday()), sel.day(), id_month_short(sel.month()))
         };
-        self.draw_text(ctx, &panel_title, &self.fmt_body_med, D2D_RECT_F { left: rx, top: body.top + 28.0, right: rx + rw, bottom: body.top + 48.0 }, brush, TEXT_PRIMARY);
+        self.draw_text(ctx, &panel_title, &self.fmt_body_med, D2D_RECT_F { left: rx, top: body.top + 26.0, right: rx + rw, bottom: body.top + 44.0 }, brush, TEXT_PRIMARY);
 
         if sel == today {
             if let Some((name, dt, days)) = upcoming_id_holiday(today) {
                 let txt = if days == 0 {
-                    format!("Libur hari ini: {name}")
+                    format!("Libur: {name}")
                 } else {
-                    format!("Libur berikutnya: {name} ({}, {} {}) ({days} hari lagi)", id_weekday_short(dt.weekday()), dt.day(), id_month_short(dt.month()))
+                    format!("Libur: {name} ({} {}, {days}h)", dt.day(), id_month_short(dt.month()))
                 };
-                self.draw_text(ctx, &txt, &self.fmt_meta_wrap, D2D_RECT_F { left: rx, top: body.top + 50.0, right: rx + rw, bottom: body.top + 96.0 }, brush, TEXT_SECONDARY);
+                self.draw_text(ctx, &txt, &self.fmt_meta, D2D_RECT_F { left: rx, top: body.top + 43.0, right: rx + rw, bottom: body.top + 60.0 }, brush, TEXT_SECONDARY);
             }
         } else {
             let diff = (sel - today).num_days();
-            let offset_txt = if diff > 0 {
-                format!("{diff} hari lagi")
-            } else {
-                format!("{} hari lalu", -diff)
-            };
+            let offset_txt = if diff > 0 { format!("{diff}h lagi") } else { format!("{}h lalu", -diff) };
             let (desc, desc_color) = if let Some(hname) = holiday_name(sel) {
-                (format!("Libur Nasional: {hname} ({offset_txt})"), ACCENT_AMBER)
+                (format!("Libur: {hname} ({offset_txt})"), ACCENT_AMBER)
             } else if sel.weekday() == Weekday::Sun {
-                (format!("Akhir pekan (Minggu)  ·  {offset_txt}"), TEXT_SECONDARY)
+                (format!("Minggu  ·  {offset_txt}"), TEXT_SECONDARY)
             } else {
                 (format!("Hari biasa  ·  {offset_txt}"), TEXT_SECONDARY)
             };
-            self.draw_text(ctx, &desc, &self.fmt_meta_wrap, D2D_RECT_F { left: rx, top: body.top + 50.0, right: rx + rw, bottom: body.top + 96.0 }, brush, desc_color);
+            self.draw_text(ctx, &desc, &self.fmt_meta, D2D_RECT_F { left: rx, top: body.top + 43.0, right: rx + rw, bottom: body.top + 60.0 }, brush, desc_color);
         }
 
+        // Compact prayer + weather strip.
+        let strip = D2D_RECT_F { left: rx, top: body.top + 64.0, right: rx + rw, bottom: body.top + 86.0 };
+        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: strip, radiusX: 7.0, radiusY: 7.0 }, brush);
+        let mut strip_parts: Vec<String> = Vec::new();
         if let Some(ps) = state.prayer_status(now_dt) {
-            let card = D2D_RECT_F { left: rx, top: body.top + 104.0, right: rx + rw, bottom: body.top + 146.0 };
-            brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
-            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card, radiusX: 10.0, radiusY: 10.0 }, brush);
-            self.draw_text(ctx, &format!("Sholat berikutnya: {}", ps.next_name.label()), &self.fmt_tiny_left, D2D_RECT_F { left: card.left + 10.0, top: card.top + 5.0, right: card.right - 10.0, bottom: card.top + 20.0 }, brush, TEXT_MUTED);
-            self.draw_tabular_text(ctx, dw, &format!("{}  ({})", ps.next_time.format("%H:%M"), format_countdown(ps.remaining_secs)), &self.fmt_body_med, D2D_RECT_F { left: card.left + 10.0, top: card.top + 20.0, right: card.right - 10.0, bottom: card.bottom - 5.0 }, brush, ACCENT_EMERALD);
+            strip_parts.push(format!("{} {}", ps.next_name.label(), ps.next_time.format("%H:%M")));
+        }
+        if let WeatherState::Ready(w) = &state.weather {
+            strip_parts.push(format!("{:.0}° {}", w.temp_c, w.condition_label));
+        }
+        if !strip_parts.is_empty() {
+            self.draw_tabular_text(ctx, dw, &strip_parts.join("  ·  "), &self.fmt_tiny_left, inset(strip, 8.0, 0.0), brush, ACCENT_EMERALD);
         }
 
-        if let WeatherState::Ready(w) = &state.weather {
-            let card = D2D_RECT_F { left: rx, top: body.top + 154.0, right: rx + rw, bottom: body.top + 194.0 };
-            brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
-            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: card, radiusX: 10.0, radiusY: 10.0 }, brush);
-            draw_weather_icon(ctx, w.icon, card.left + 20.0, (card.top + card.bottom) * 0.5, 11.0, brush);
-            self.draw_tabular_text(ctx, dw, &format!("{:.0}°  {}", w.temp_c, w.condition_label), &self.fmt_meta, D2D_RECT_F { left: card.left + 38.0, top: card.top, right: card.right - 10.0, bottom: card.bottom }, brush, TEXT_PRIMARY);
+        // Task list for selected date.
+        self.draw_text(ctx, "Tugas", &self.fmt_tiny_left, D2D_RECT_F { left: rx, top: body.top + 92.0, right: rx + rw, bottom: body.top + 108.0 }, brush, TEXT_MUTED);
+        let day_tasks = state.tasks.for_date(sel);
+        let mut ty = body.top + 108.0;
+        if day_tasks.is_empty() {
+            self.draw_text(ctx, "Belum ada tugas", &self.fmt_meta, D2D_RECT_F { left: rx, top: ty + 6.0, right: rx + rw, bottom: ty + 28.0 }, brush, TEXT_MUTED);
+        } else {
+            for task in day_tasks.iter().take(3) {
+                let row_r = D2D_RECT_F { left: rx, top: ty, right: rx + rw, bottom: ty + 22.0 };
+                let chk_r = D2D_RECT_F { left: rx, top: ty + 3.0, right: rx + 16.0, bottom: ty + 19.0 };
+                let del_r = D2D_RECT_F { left: rx + rw - 18.0, top: ty + 2.0, right: rx + rw, bottom: ty + 20.0 };
+
+                let chk_box = D2D_RECT_F { left: chk_r.left + 1.0, top: chk_r.top + 1.5, right: chk_r.left + 13.5, bottom: chk_r.top + 14.0 };
+                if task.done {
+                    brush.SetColor(&color(ACCENT_EMERALD, 1.0));
+                    ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: chk_box, radiusX: 3.5, radiusY: 3.5 }, brush);
+                    brush.SetColor(&color(TEXT_ON_ACCENT, 1.0));
+                    ctx.DrawLine(D2D_POINT_2F { x: chk_box.left + 3.0, y: chk_box.top + 6.5 }, D2D_POINT_2F { x: chk_box.left + 5.2, y: chk_box.top + 9.0 }, brush, 1.5, None);
+                    ctx.DrawLine(D2D_POINT_2F { x: chk_box.left + 5.2, y: chk_box.top + 9.0 }, D2D_POINT_2F { x: chk_box.left + 9.5, y: chk_box.top + 3.5 }, brush, 1.5, None);
+                } else {
+                    brush.SetColor(&color(BORDER_CONTROL, 1.0));
+                    ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: chk_box, radiusX: 3.5, radiusY: 3.5 }, brush, 1.2, None);
+                }
+                self.draw_text(
+                    ctx,
+                    &task.text,
+                    &self.fmt_meta,
+                    D2D_RECT_F { left: chk_r.right + 4.0, top: row_r.top, right: del_r.left - 2.0, bottom: row_r.bottom },
+                    brush,
+                    if task.done { TEXT_MUTED } else { TEXT_PRIMARY },
+                );
+                self.draw_text(ctx, "x", &self.fmt_tiny_center, del_r, brush, TEXT_MUTED);
+                hits.push(HitRegion { rect: chk_r, action: UiAction::CalendarToggleTask(task.id), is_interactive: true });
+                hits.push(HitRegion { rect: del_r, action: UiAction::CalendarDeleteTask(task.id), is_interactive: true });
+                ty += 23.0;
+            }
         }
+
+        // Bottom task input box.
+        let inp_r = D2D_RECT_F { left: rx, top: body.bottom - 26.0, right: rx + rw, bottom: body.bottom - 1.0 };
+        let inp_rr = D2D1_ROUNDED_RECT { rect: inp_r, radiusX: 8.0, radiusY: 8.0 };
+        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        ctx.FillRoundedRectangle(&inp_rr, brush);
+        brush.SetColor(&color(if state.task_input_active { ACCENT_EMERALD } else { BORDER_CONTROL }, if state.task_input_active { 1.0 } else { 0.7 }));
+        ctx.DrawRoundedRectangle(&inp_rr, brush, if state.task_input_active { 1.4 } else { 1.0 }, None);
+        if state.task_draft.is_empty() && !state.task_input_active {
+            self.draw_text(ctx, "Tambah tugas... (Enter)", &self.fmt_tiny_left, inset(inp_r, 8.0, 0.0), brush, TEXT_MUTED);
+        } else {
+            let shown = if state.task_input_active { format!("{}|", state.task_draft) } else { state.task_draft.clone() };
+            self.draw_text(ctx, &shown, &self.fmt_meta, inset(inp_r, 8.0, 0.0), brush, TEXT_PRIMARY);
+        }
+        hits.push(HitRegion { rect: inp_r, action: UiAction::CalendarFocusTaskInput, is_interactive: true });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -974,6 +1056,85 @@ impl IslandRenderer {
                 }
             }
         }
+    }
+
+    unsafe fn draw_focus_tab(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        dw: &IDWriteFactory,
+        body: D2D_RECT_F,
+        state: &IslandState,
+        hits: &mut Vec<HitRegion>,
+        brush: &ID2D1SolidColorBrush,
+    ) {
+        let f = &state.focus;
+        self.draw_text(ctx, "Timer Fokus", &self.fmt_heading, D2D_RECT_F { right: body.right - 120.0, bottom: body.top + 22.0, ..body }, brush, TEXT_PRIMARY);
+        let (phase_lbl, phase_col) = match f.phase {
+            FocusPhase::Idle => ("Siap", TEXT_SECONDARY),
+            FocusPhase::Running => ("Berjalan", ACCENT_EMERALD),
+            FocusPhase::Paused => ("Dijeda", ACCENT_AMBER),
+            FocusPhase::Finished => ("Selesai", ACCENT_EMERALD),
+        };
+        self.draw_text(ctx, phase_lbl, &self.fmt_meta_right, D2D_RECT_F { left: body.right - 120.0, bottom: body.top + 22.0, ..body }, brush, phase_col);
+
+        // Left hero countdown + progress bar.
+        let left_w = 186.0;
+        let time_r = D2D_RECT_F { left: body.left, top: body.top + 36.0, right: body.left + left_w, bottom: body.top + 96.0 };
+        self.draw_tabular_text(ctx, dw, &f.format_mmss(), &self.fmt_temp_xl, time_r, brush, if f.phase == FocusPhase::Running { ACCENT_EMERALD } else { TEXT_PRIMARY });
+        self.draw_text(ctx, &format!("Target {} menit", f.preset_minutes), &self.fmt_meta, D2D_RECT_F { left: body.left, top: body.top + 96.0, right: body.left + left_w, bottom: body.top + 114.0 }, brush, TEXT_SECONDARY);
+
+        let bar_r = D2D_RECT_F { left: body.left, top: body.top + 124.0, right: body.left + left_w - 8.0, bottom: body.top + 130.0 };
+        let ratio = if f.total_secs > 0 {
+            (1.0 - f.remaining_secs as f32 / f.total_secs as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_r, radiusX: 3.0, radiusY: 3.0 }, brush);
+        if ratio > 0.01 {
+            brush.SetColor(&color(ACCENT_EMERALD, 1.0));
+            ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { right: bar_r.left + (bar_r.right - bar_r.left) * ratio, ..bar_r }, radiusX: 3.0, radiusY: 3.0 }, brush);
+        }
+
+        // Right side: 2x2 preset chips + Mulai/Jeda & Reset.
+        let rx = body.left + left_w + 18.0;
+        let rw = body.right - rx;
+        let gap = 8.0;
+        let chip_w = (rw - gap) * 0.5;
+        let chip_h = 30.0;
+        let presets = [15u32, 25, 45, 50];
+        for (i, mins) in presets.into_iter().enumerate() {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            let cr = D2D_RECT_F {
+                left: rx + col * (chip_w + gap),
+                top: body.top + 38.0 + row * (chip_h + gap),
+                right: rx + col * (chip_w + gap) + chip_w,
+                bottom: body.top + 38.0 + row * (chip_h + gap) + chip_h,
+            };
+            let active = f.preset_minutes == mins;
+            let rr = D2D1_ROUNDED_RECT { rect: cr, radiusX: 8.0, radiusY: 8.0 };
+            brush.SetColor(&color(if active { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, 1.0));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&color(if active { ACCENT_EMERALD } else { BORDER_HAIRLINE }, 0.9));
+            ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            self.draw_tabular_text(ctx, dw, &format!("{mins}m"), &self.fmt_meta_center, cr, brush, if active { ACCENT_EMERALD } else { TEXT_PRIMARY });
+            hits.push(HitRegion { rect: cr, action: UiAction::FocusSetPreset(mins), is_interactive: true });
+        }
+
+        let btn_y = body.top + 112.0;
+        let btn_h = 32.0;
+        let start_lbl = match f.phase {
+            FocusPhase::Idle | FocusPhase::Finished => "Mulai",
+            FocusPhase::Running => "Jeda",
+            FocusPhase::Paused => "Lanjut",
+        };
+        let start_r = D2D_RECT_F { left: rx, top: btn_y, right: rx + rw * 0.58, bottom: btn_y + btn_h };
+        let reset_r = D2D_RECT_F { left: start_r.right + gap, top: btn_y, right: rx + rw, bottom: btn_y + btn_h };
+        self.draw_button(ctx, start_r, start_lbl, true, false, brush);
+        self.draw_button(ctx, reset_r, "Reset", false, false, brush);
+        hits.push(HitRegion { rect: start_r, action: UiAction::FocusStartPause, is_interactive: true });
+        hits.push(HitRegion { rect: reset_r, action: UiAction::FocusReset, is_interactive: true });
     }
 
     unsafe fn draw_weather_tab(
@@ -1269,6 +1430,12 @@ unsafe fn draw_tab_icon(
             ctx.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 5.5, radiusY: 5.5 }, brush, 1.3, None);
             ctx.DrawLine(D2D_POINT_2F { x: cx, y: cy }, D2D_POINT_2F { x: cx, y: cy - 3.2 }, brush, 1.3, None);
             ctx.DrawLine(D2D_POINT_2F { x: cx, y: cy }, D2D_POINT_2F { x: cx + 2.6, y: cy + 1.2 }, brush, 1.3, None);
+        }
+        ExpandedTab::Focus => {
+            // Stopwatch icon.
+            ctx.DrawLine(D2D_POINT_2F { x: cx - 2.2, y: cy - 6.0 }, D2D_POINT_2F { x: cx + 2.2, y: cy - 6.0 }, brush, 1.3, None);
+            ctx.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy + 0.5 }, radiusX: 4.8, radiusY: 4.8 }, brush, 1.3, None);
+            ctx.DrawLine(D2D_POINT_2F { x: cx, y: cy + 0.5 }, D2D_POINT_2F { x: cx + 2.1, y: cy - 1.6 }, brush, 1.3, None);
         }
         ExpandedTab::Weather => {
             ctx.DrawEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx - 1.0, y: cy - 1.0 }, radiusX: 3.4, radiusY: 3.4 }, brush, 1.3, None);

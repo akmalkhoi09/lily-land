@@ -5,6 +5,7 @@ pub mod tray;
 
 use crate::config::{config_path, AppConfig, IslandStyle};
 use crate::events::{AppEvent, ExpandedTab, MediaCommand, NotificationCommand, UiAction};
+use crate::services::calendar::tasks_path;
 use crate::services::controls::{ControlCommand, ControlsService};
 use crate::services::lyrics::{LyricsRequest, LyricsService, LyricsState};
 use crate::services::notifications::NotificationService;
@@ -29,20 +30,20 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
     VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
-    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW,
-    CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN,
-    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
-    WM_ACTIVATE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WA_INACTIVE,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    IsWindowVisible, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
+    IDC_HAND, MSG, SM_CXSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
+    WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WA_INACTIVE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 20;
@@ -227,12 +228,25 @@ impl AppController {
         let _ = self.state.step_animations(dt, reduced);
 
         if !self.state.visible {
-            if self.window_shown {
+            if self.window_shown || unsafe { IsWindowVisible(self.hwnd).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                 }
                 self.window_shown = false;
             }
+            if self.hover_timer_armed {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_HOVER);
+                }
+                self.hover_timer_armed = false;
+            }
+            if self.leave_timer_armed {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_LEAVE_COLLAPSE);
+                }
+                self.leave_timer_armed = false;
+            }
+            self.outside_safe_ticks = 0;
             self.sync_anim_timer();
             return;
         }
@@ -317,9 +331,29 @@ impl AppController {
         } else {
             cfg.island.top_offset_px
         };
+        if self.state.focus.preset_minutes != cfg.island.focus_minutes {
+            self.state.focus.set_preset(cfg.island.focus_minutes);
+        }
+        let disabled = !cfg.island.enabled;
         self.state.config = cfg;
         self.state.config_warning = warn;
         self.last_window_y = top_offset;
+        if disabled {
+            self.state.collapse();
+            if self.hover_timer_armed {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_HOVER);
+                }
+                self.hover_timer_armed = false;
+            }
+            if self.leave_timer_armed {
+                unsafe {
+                    let _ = KillTimer(self.hwnd, TIMER_LEAVE_COLLAPSE);
+                }
+                self.leave_timer_armed = false;
+            }
+            self.outside_safe_ticks = 0;
+        }
 
         unsafe {
             let sw = GetSystemMetrics(SM_CXSCREEN);
@@ -331,7 +365,7 @@ impl AppController {
                 top_offset,
                 MAX_WINDOW_WIDTH,
                 MAX_WINDOW_HEIGHT,
-                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                SWP_NOACTIVATE,
             );
         }
         let now_dt = Local::now().naive_local();
@@ -362,6 +396,9 @@ impl AppController {
     fn dispatch_action(&mut self, action: UiAction) {
         match action {
             UiAction::ToggleExpand => {
+                if !self.state.config.island.enabled {
+                    return;
+                }
                 self.state.toggle_expand();
                 if self.state.expanded {
                     if self.state.active_tab == ExpandedTab::Controls {
@@ -399,6 +436,35 @@ impl AppController {
             UiAction::CalendarNextMonth => self.state.step_calendar_month(1),
             UiAction::CalendarSelectDate(d) => self.state.select_calendar_date(d),
             UiAction::CalendarResetToday => self.state.reset_calendar_today(Local::now().date_naive()),
+            UiAction::CalendarFocusTaskInput => {
+                self.state.task_input_active = true;
+                unsafe {
+                    let _ = SetForegroundWindow(self.hwnd);
+                    let _ = SetFocus(self.hwnd);
+                }
+            }
+            UiAction::CalendarToggleTask(id) => {
+                if self.state.tasks.toggle_done(id) {
+                    let _ = self.state.tasks.save(&tasks_path());
+                }
+            }
+            UiAction::CalendarDeleteTask(id) => {
+                if self.state.tasks.delete(id) {
+                    let _ = self.state.tasks.save(&tasks_path());
+                }
+            }
+            UiAction::FocusStartPause => {
+                self.state.focus.start_or_pause(Instant::now());
+            }
+            UiAction::FocusReset => {
+                self.state.focus.reset();
+            }
+            UiAction::FocusSetPreset(m) => {
+                self.state.focus.set_preset(m);
+            }
+            UiAction::DismissFocusAlert => {
+                self.state.focus.dismiss_alert();
+            }
             UiAction::RefreshWeather => self.weather_svc.refresh_now(),
             UiAction::ControlToggleDarkMode => self.controls_svc.send(ControlCommand::ToggleDarkMode),
             UiAction::ControlToggleMute => self.controls_svc.send(ControlCommand::ToggleMute),
@@ -556,6 +622,13 @@ impl AppController {
             }
         }
 
+        let (focus_changed, focus_finished) = self.state.focus.tick(now);
+        if focus_finished {
+            crate::services::prayer::play_gentle_chime();
+        }
+        if focus_changed {
+            dirty = true;
+        }
         let cur_min = now_local.format("%M").to_string().parse::<u32>().unwrap_or(0);
         if cur_min != self.last_clock_min {
             self.last_clock_min = cur_min;
@@ -688,6 +761,7 @@ pub fn run_app(
 
     APP_CTX.with(|cell| {
         if let Some(c) = cell.borrow_mut().as_mut() {
+            c.state.sync_targets(Local::now().naive_local(), Instant::now());
             c.render_now();
             if open_dashboard_on_start {
                 dashboard::open_dashboard(c.make_dashboard_snapshot(), c.app_tx.clone());
@@ -885,8 +959,22 @@ unsafe extern "system" fn island_wnd_proc(
                 APP_CTX.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(ctrl) = b.as_mut() {
+                            if act != UiAction::CalendarFocusTaskInput {
+                                ctrl.state.task_input_active = false;
+                            }
                             ctrl.state.focused_control_index = None;
                             ctrl.dispatch_action(act);
+                        }
+                    }
+                });
+            } else {
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            if ctrl.state.task_input_active {
+                                ctrl.state.task_input_active = false;
+                                ctrl.render_now();
+                            }
                         }
                     }
                 });
@@ -976,6 +1064,46 @@ unsafe extern "system" fn island_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_CHAR => {
+            let code = wparam.0 as u32;
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        if !ctrl.state.task_input_active {
+                            return;
+                        }
+                        if let Some(ch) = char::from_u32(code) {
+                            match ch {
+                                '\r' | '\n' => {
+                                    if !ctrl.state.task_draft.trim().is_empty() {
+                                        let date = ctrl.state.selected_date;
+                                        let text = std::mem::take(&mut ctrl.state.task_draft);
+                                        if ctrl.state.tasks.add(date, &text).is_some() {
+                                            let _ = ctrl.state.tasks.save(&tasks_path());
+                                        }
+                                    } else {
+                                        ctrl.state.task_input_active = false;
+                                    }
+                                    ctrl.render_now();
+                                }
+                                '\x08' => {
+                                    ctrl.state.task_draft.pop();
+                                    ctrl.render_now();
+                                }
+                                c if !c.is_control() => {
+                                    if ctrl.state.task_draft.chars().count() < 56 {
+                                        ctrl.state.task_draft.push(c);
+                                        ctrl.render_now();
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_KEYDOWN => {
             let vk = wparam.0 as u16;
             let shift = unsafe {
@@ -986,6 +1114,13 @@ unsafe extern "system" fn island_wnd_proc(
             APP_CTX.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(ctrl) = b.as_mut() {
+                        if ctrl.state.task_input_active {
+                            if vk == VK_ESCAPE.0 {
+                                ctrl.state.task_input_active = false;
+                                ctrl.render_now();
+                            }
+                            return;
+                        }
                         if vk == VK_ESCAPE.0 {
                             ctrl.dispatch_action(UiAction::Collapse);
                         } else if vk == VK_TAB.0 {
@@ -1028,7 +1163,7 @@ unsafe extern "system" fn island_wnd_proc(
                                 }
                             }
                         } else if id == TIMER_LEAVE_COLLAPSE {
-                            if !ctrl.state.expanded || ctrl.dragging_slider.is_some() {
+                            if !ctrl.state.expanded || ctrl.dragging_slider.is_some() || ctrl.state.task_input_active {
                                 let _ = KillTimer(hwnd, TIMER_LEAVE_COLLAPSE);
                                 ctrl.leave_timer_armed = false;
                                 ctrl.outside_safe_ticks = 0;
@@ -1065,6 +1200,7 @@ unsafe extern "system" fn island_wnd_proc(
                 APP_CTX.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(ctrl) = b.as_mut() {
+                            ctrl.state.task_input_active = false;
                             if ctrl.state.expanded
                                 && ctrl.state.expanded_at.elapsed()
                                     > std::time::Duration::from_millis(250)

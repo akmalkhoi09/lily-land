@@ -2,7 +2,7 @@ pub mod spring;
 
 use crate::config::AppConfig;
 use crate::events::{ExpandedTab, MediaSnapshot, NotificationItem, PlaybackStatus, UiAction};
-use crate::services::calendar::step_month;
+use crate::services::calendar::{step_month, tasks_path, TaskStore};
 use crate::services::controls::ControlsSnapshot;
 use crate::services::lyrics::LyricsState;
 use crate::services::notifications::NotificationAccessState;
@@ -16,6 +16,136 @@ use std::time::{Duration, Instant};
 pub const MAX_WINDOW_WIDTH: i32 = 484;
 pub const MAX_WINDOW_HEIGHT: i32 = 286;
 pub const PRAYER_ALERT_DURATION: Duration = Duration::from_secs(6);
+pub const FOCUS_ALERT_DURATION: Duration = Duration::from_secs(6);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPhase {
+    Idle,
+    Running,
+    Paused,
+    Finished,
+}
+
+#[derive(Debug, Clone)]
+pub struct FocusTimerState {
+    pub phase: FocusPhase,
+    pub preset_minutes: u32,
+    pub total_secs: u64,
+    pub remaining_secs: u64,
+    pub last_tick: Option<Instant>,
+    pub finished_at: Option<Instant>,
+    pub alert_dismissed: bool,
+}
+
+impl FocusTimerState {
+    pub fn new(preset_minutes: u32) -> Self {
+        let mins = preset_minutes.clamp(1, 180);
+        let secs = mins as u64 * 60;
+        Self {
+            phase: FocusPhase::Idle,
+            preset_minutes: mins,
+            total_secs: secs,
+            remaining_secs: secs,
+            last_tick: None,
+            finished_at: None,
+            alert_dismissed: false,
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.phase == FocusPhase::Running
+    }
+
+    pub fn is_alert_active(&self, now: Instant) -> bool {
+        self.phase == FocusPhase::Finished
+            && !self.alert_dismissed
+            && self
+                .finished_at
+                .map(|t| now.saturating_duration_since(t) < FOCUS_ALERT_DURATION)
+                .unwrap_or(false)
+    }
+
+    pub fn start_or_pause(&mut self, now: Instant) {
+        match self.phase {
+            FocusPhase::Idle | FocusPhase::Finished => {
+                if self.remaining_secs == 0 || self.phase == FocusPhase::Finished {
+                    self.total_secs = self.preset_minutes as u64 * 60;
+                    self.remaining_secs = self.total_secs;
+                }
+                self.phase = FocusPhase::Running;
+                self.last_tick = Some(now);
+                self.finished_at = None;
+                self.alert_dismissed = false;
+            }
+            FocusPhase::Running => {
+                self.phase = FocusPhase::Paused;
+                self.last_tick = None;
+            }
+            FocusPhase::Paused => {
+                self.phase = FocusPhase::Running;
+                self.last_tick = Some(now);
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.phase = FocusPhase::Idle;
+        self.total_secs = self.preset_minutes as u64 * 60;
+        self.remaining_secs = self.total_secs;
+        self.last_tick = None;
+        self.finished_at = None;
+        self.alert_dismissed = false;
+    }
+
+    pub fn set_preset(&mut self, minutes: u32) {
+        let mins = minutes.clamp(1, 180);
+        self.preset_minutes = mins;
+        if matches!(self.phase, FocusPhase::Idle | FocusPhase::Finished) {
+            self.total_secs = mins as u64 * 60;
+            self.remaining_secs = self.total_secs;
+            if self.phase == FocusPhase::Finished {
+                self.phase = FocusPhase::Idle;
+                self.finished_at = None;
+                self.alert_dismissed = false;
+            }
+        }
+    }
+
+    pub fn dismiss_alert(&mut self) {
+        self.alert_dismissed = true;
+    }
+
+    /// Returns `(display_changed, just_finished)`.
+    pub fn tick(&mut self, now: Instant) -> (bool, bool) {
+        if self.phase != FocusPhase::Running {
+            return (false, false);
+        }
+        let Some(prev) = self.last_tick else {
+            self.last_tick = Some(now);
+            return (false, false);
+        };
+        let elapsed_secs = now.saturating_duration_since(prev).as_secs();
+        if elapsed_secs == 0 {
+            return (false, false);
+        }
+        self.last_tick = Some(prev + Duration::from_secs(elapsed_secs));
+        if elapsed_secs >= self.remaining_secs {
+            self.remaining_secs = 0;
+            self.phase = FocusPhase::Finished;
+            self.last_tick = None;
+            self.finished_at = Some(now);
+            self.alert_dismissed = false;
+            (true, true)
+        } else {
+            self.remaining_secs -= elapsed_secs;
+            (true, false)
+        }
+    }
+
+    pub fn format_mmss(&self) -> String {
+        format!("{:02}:{:02}", self.remaining_secs / 60, self.remaining_secs % 60)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IslandMode {
@@ -25,6 +155,7 @@ pub enum IslandMode {
     CompactMusic,
     SplitMusicPrayer,
     PrayerAlert,
+    FocusAlert,
     NotificationToast,
     Expanded(ExpandedTab),
 }
@@ -73,6 +204,11 @@ impl PillGeometry {
                 height: 58.0,
                 corner_radius: 22.0,
             },
+            IslandMode::FocusAlert => Self {
+                width: 334.0,
+                height: 56.0,
+                corner_radius: 22.0,
+            },
             IslandMode::NotificationToast => Self {
                 width: 368.0,
                 height: 66.0,
@@ -81,8 +217,9 @@ impl PillGeometry {
             IslandMode::Expanded(tab) => {
                 let h = match tab {
                     ExpandedTab::Music => 252.0,
-                    ExpandedTab::Calendar => 264.0,
+                    ExpandedTab::Calendar => 272.0,
                     ExpandedTab::Prayer => 216.0,
+                    ExpandedTab::Focus => 214.0,
                     ExpandedTab::Weather => 226.0,
                     ExpandedTab::Notifications => 222.0,
                     ExpandedTab::Controls => 244.0,
@@ -150,6 +287,10 @@ pub struct IslandState {
     pub calendar_year: i32,
     pub calendar_month: u32,
     pub selected_date: NaiveDate,
+    pub tasks: TaskStore,
+    pub task_input_active: bool,
+    pub task_draft: String,
+    pub focus: FocusTimerState,
 
     pub notification_access: NotificationAccessState,
     pub recent_notifications: VecDeque<NotificationItem>,
@@ -170,10 +311,12 @@ impl IslandState {
         let mut tab_anim = Spring::new(1.0);
         tab_anim.stiffness = 460.0;
         tab_anim.damping = 34.0;
+        let initial_visible = config.island.enabled;
+        let initial_focus_mins = config.island.focus_minutes;
         Self {
             config,
             config_warning,
-            visible: true,
+            visible: initial_visible,
             fullscreen: false,
             slim_context: false,
             hover_active: false,
@@ -192,6 +335,10 @@ impl IslandState {
             calendar_year: now_local.year(),
             calendar_month: now_local.month(),
             selected_date: now_local.date_naive(),
+            tasks: TaskStore::load(&tasks_path()),
+            task_input_active: false,
+            task_draft: String::new(),
+            focus: FocusTimerState::new(initial_focus_mins),
             notification_access: NotificationAccessState::Unavailable(
                 "Memeriksa izin notifikasi...".to_string(),
             ),
@@ -235,6 +382,7 @@ impl IslandState {
         }
         self.active_tab = next;
         self.expanded = true;
+        self.task_input_active = false;
     }
 
     pub fn step_calendar_month(&mut self, delta: i32) {
@@ -247,12 +395,14 @@ impl IslandState {
         self.selected_date = date;
         self.calendar_year = date.year();
         self.calendar_month = date.month();
+        self.task_input_active = false;
     }
 
     pub fn reset_calendar_today(&mut self, today: NaiveDate) {
         self.selected_date = today;
         self.calendar_year = today.year();
         self.calendar_month = today.month();
+        self.task_input_active = false;
     }
 
     pub fn open_expanded_from_hover(&mut self) {
@@ -296,6 +446,7 @@ impl IslandState {
 
     pub fn has_live_indicator(&self, now_dt: NaiveDateTime) -> bool {
         self.is_media_playing()
+            || self.focus.is_running()
             || self
                 .prayer_status(now_dt)
                 .map(|s| s.in_countdown)
@@ -340,6 +491,9 @@ impl IslandState {
         if self.is_prayer_alert_active(now) {
             return IslandMode::PrayerAlert;
         }
+        if self.focus.is_alert_active(now) {
+            return IslandMode::FocusAlert;
+        }
         if self.is_toast_active(now) {
             return IslandMode::NotificationToast;
         }
@@ -377,8 +531,23 @@ impl IslandState {
         self.ensure_valid_active_tab();
         let new_visible = self.is_visible(now);
         let new_mode = self.target_mode(now_dt, now);
-        let geom = PillGeometry::for_mode_and_config(new_mode, self.config.island.show_date_in_standby);
-        let changed = new_visible != self.visible || new_mode != self.current_mode;
+        let mut geom = PillGeometry::for_mode_and_config(new_mode, self.config.island.show_date_in_standby);
+        if self.focus.is_running() {
+            match new_mode {
+                IslandMode::Slim => geom.width = 106.0,
+                IslandMode::Standby => {
+                    geom.width = if self.config.island.show_date_in_standby {
+                        204.0
+                    } else {
+                        142.0
+                    };
+                }
+                _ => {}
+            }
+        }
+        let changed = new_visible != self.visible
+            || new_mode != self.current_mode
+            || (self.width_spring.target - geom.width).abs() > 0.1;
         self.visible = new_visible;
         self.current_mode = new_mode;
         self.width_spring.set_target(geom.width);
@@ -422,6 +591,7 @@ impl IslandState {
     pub fn focusable_count(&self) -> usize {
         if !self.expanded {
             if self.current_mode == IslandMode::PrayerAlert
+                || self.current_mode == IslandMode::FocusAlert
                 || self.current_mode == IslandMode::NotificationToast
             {
                 return 1;
@@ -455,6 +625,7 @@ impl IslandState {
         if !self.expanded {
             return match self.current_mode {
                 IslandMode::PrayerAlert => Some(UiAction::DismissPrayerAlert),
+                IslandMode::FocusAlert => Some(UiAction::DismissFocusAlert),
                 IslandMode::NotificationToast => self
                     .active_toast
                     .as_ref()
@@ -478,6 +649,7 @@ impl IslandState {
         self.expanded = false;
         self.hover_active = false;
         self.focused_control_index = None;
+        self.task_input_active = false;
         self.collapsed_at = Instant::now();
     }
 
@@ -714,5 +886,69 @@ mod tests {
         state.current_mode = IslandMode::Standby;
         state.open_expanded_from_hover();
         assert_eq!(state.active_tab, ExpandedTab::Calendar);
+    }
+
+    #[test]
+    fn disabled_island_is_never_visible_even_with_alerts_or_expand() {
+        let mut cfg = AppConfig::default();
+        cfg.island.enabled = false;
+        let mut state = IslandState::new(cfg, None);
+        let t0 = Instant::now();
+        assert!(!state.visible);
+        assert!(!state.is_visible(t0));
+        state.prayer_alert = Some(PrayerAlert {
+            name: PrayerName::Maghrib,
+            time: NaiveTime::from_hms_opt(18, 10, 0).unwrap(),
+            shown_at: t0,
+            dismissed: false,
+        });
+        state.expanded = true;
+        assert!(!state.is_visible(t0));
+    }
+
+    #[test]
+    fn focus_timer_counts_down_pauses_resumes_and_finishes() {
+        let mut f = FocusTimerState::new(1);
+        let t0 = Instant::now();
+        assert_eq!(f.remaining_secs, 60);
+        assert_eq!(f.tick(t0 + Duration::from_secs(5)), (false, false));
+
+        f.start_or_pause(t0);
+        assert!(f.is_running());
+        assert_eq!(f.tick(t0 + Duration::from_secs(10)), (true, false));
+        assert_eq!(f.remaining_secs, 50);
+        assert_eq!(f.format_mmss(), "00:50");
+
+        f.start_or_pause(t0 + Duration::from_secs(12));
+        assert_eq!(f.phase, FocusPhase::Paused);
+        assert_eq!(f.tick(t0 + Duration::from_secs(20)), (false, false));
+        assert_eq!(f.remaining_secs, 50);
+
+        let t1 = t0 + Duration::from_secs(20);
+        f.start_or_pause(t1);
+        assert_eq!(f.tick(t1 + Duration::from_secs(50)), (true, true));
+        assert_eq!(f.phase, FocusPhase::Finished);
+        assert!(f.is_alert_active(t1 + Duration::from_secs(51)));
+        assert!(!f.is_alert_active(t1 + Duration::from_secs(57)));
+    }
+
+    #[test]
+    fn focus_alert_mode_and_dismiss() {
+        let mut state = make_state();
+        let d = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let now_dt = NaiveDateTime::new(d, NaiveTime::from_hms_opt(10, 0, 0).unwrap());
+        let t0 = Instant::now();
+        state.focus.set_preset(15);
+        state.focus.start_or_pause(t0);
+        assert_eq!(state.focus.tick(t0 + Duration::from_secs(15 * 60)), (true, true));
+        assert_eq!(
+            state.target_mode(now_dt, t0 + Duration::from_secs(15 * 60)),
+            IslandMode::FocusAlert
+        );
+        state.focus.dismiss_alert();
+        assert_eq!(
+            state.target_mode(now_dt, t0 + Duration::from_secs(15 * 60)),
+            IslandMode::Standby
+        );
     }
 }

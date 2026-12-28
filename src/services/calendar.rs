@@ -1,4 +1,86 @@
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CalendarTask {
+    pub id: u64,
+    pub date: String,
+    pub text: String,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskStore {
+    pub tasks: Vec<CalendarTask>,
+}
+
+pub fn tasks_path() -> PathBuf {
+    crate::config::config_dir().join("tasks.json")
+}
+
+impl TaskStore {
+    pub fn load(path: &Path) -> Self {
+        let Ok(raw) = fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("Gagal membuat folder tugas: {e}"))?;
+        }
+        let body = serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Gagal memformat tasks.json: {e}"))?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, body).map_err(|e| format!("Gagal menulis tugas sementara: {e}"))?;
+        fs::rename(&tmp, path).map_err(|e| format!("Gagal memperbarui tasks.json: {e}"))?;
+        Ok(())
+    }
+
+    pub fn for_date(&self, date: NaiveDate) -> Vec<&CalendarTask> {
+        let key = date.format("%Y-%m-%d").to_string();
+        self.tasks.iter().filter(|t| t.date == key).collect()
+    }
+
+    pub fn has_pending_tasks(&self, date: NaiveDate) -> bool {
+        let key = date.format("%Y-%m-%d").to_string();
+        self.tasks.iter().any(|t| t.date == key && !t.done)
+    }
+
+    pub fn add(&mut self, date: NaiveDate, text: &str) -> Option<u64> {
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return None;
+        }
+        let id = self.tasks.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+        self.tasks.push(CalendarTask {
+            id,
+            date: date.format("%Y-%m-%d").to_string(),
+            text: cleaned.to_string(),
+            done: false,
+        });
+        Some(id)
+    }
+
+    pub fn toggle_done(&mut self, id: u64) -> bool {
+        if let Some(t) = self.tasks.iter_mut().find(|t| t.id == id) {
+            t.done = !t.done;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn delete(&mut self, id: u64) -> bool {
+        let before = self.tasks.len();
+        self.tasks.retain(|t| t.id != id);
+        self.tasks.len() != before
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalendarCell {
@@ -217,5 +299,36 @@ mod tests {
     fn step_month_rolls_year_boundaries() {
         assert_eq!(step_month(2026, 12, 1), (2027, 1));
         assert_eq!(step_month(2027, 1, -1), (2026, 12));
+    }
+
+    #[test]
+    fn task_store_crud_date_filter_and_round_trip() {
+        let dir = std::env::temp_dir().join(format!("lily-land-tasks-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("tasks.json");
+
+        let d1 = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let d2 = NaiveDate::from_ymd_opt(2026, 12, 30).unwrap();
+        let mut store = TaskStore::default();
+        assert!(store.add(d1, "   ").is_none());
+
+        let id1 = store.add(d1, "Kirim laporan").expect("task should be added");
+        let id2 = store.add(d2, "Rapat pagi").expect("task should be added");
+        assert!(store.has_pending_tasks(d1));
+        assert_eq!(store.for_date(d1).len(), 1);
+        assert_eq!(store.for_date(d2).len(), 1);
+
+        assert!(store.toggle_done(id1));
+        assert!(!store.has_pending_tasks(d1));
+        assert!(store.has_pending_tasks(d2));
+
+        store.save(&path).expect("save should succeed");
+        let mut loaded = TaskStore::load(&path);
+        assert_eq!(loaded, store);
+        assert!(loaded.delete(id2));
+        assert!(loaded.for_date(d2).is_empty());
+        assert!(!loaded.delete(999));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

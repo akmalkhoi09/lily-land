@@ -156,6 +156,7 @@ enum DashAction {
     ToggleAutoStart,
     SetHoverDelay(u64),
     SetCountdown(u32),
+    SetFocusMinutes(u32),
     ToggleMediaEnabled,
     ToggleSkipUntitled,
     SaveMediaIgnore,
@@ -384,7 +385,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let w = 940;
-    let h = 790;
+    let h = 830;
     let x = ((sw - w) / 2).max(20);
     let y = ((sh - h) / 2).max(20);
     let title = wide("Lily-Land");
@@ -732,6 +733,10 @@ impl DashboardState {
                 self.snapshot.config.prayer.countdown_minutes = m;
                 self.persist_config(None);
             }
+            DashAction::SetFocusMinutes(m) => {
+                self.snapshot.config.island.focus_minutes = m;
+                self.persist_config(None);
+            }
             DashAction::ToggleMediaEnabled => {
                 self.snapshot.config.media.enabled = !self.snapshot.config.media.enabled;
                 self.persist_config(None);
@@ -1060,15 +1065,15 @@ impl DashboardState {
         let btn_rect = D2D_RECT_F { left: 14.0, top: h - 52.0, right: SIDEBAR_W - 14.0, bottom: h - 14.0 };
         brush.SetColor(&color(DASH_INK, 1.0));
         rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: btn_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
-        self.draw_text(
-            rt,
-            if self.snapshot.island_expanded { "Tutup Island" } else { "Buka Island" },
-            &self.fmt_btn_dark,
-            btn_rect,
-            brush,
-            DASH_INK_ON_DARK,
-        );
-        self.hits.push(HitItem { rect: btn_rect, action: DashAction::ToggleIslandExpand, is_sidebar: true, is_text: false });
+        let (btn_lbl, btn_act) = if !island_on {
+            ("Aktifkan Island", DashAction::ToggleIslandEnabled)
+        } else if self.snapshot.island_expanded {
+            ("Tutup Island", DashAction::ToggleIslandExpand)
+        } else {
+            ("Buka Island", DashAction::ToggleIslandExpand)
+        };
+        self.draw_text(rt, btn_lbl, &self.fmt_btn_dark, btn_rect, brush, DASH_INK_ON_DARK);
+        self.hits.push(HitItem { rect: btn_rect, action: btn_act, is_sidebar: true, is_text: false });
     }
 
     unsafe fn draw_page_island(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
@@ -1155,7 +1160,7 @@ impl DashboardState {
         }
         y += group_h + 12.0;
 
-        let bot_h = 100.0;
+        let bot_h = 150.0;
         self.draw_card_box(rt, brush, x, y, w, bot_h);
         let hover_opts = [(100u64, "100ms"), (150, "150ms"), (200, "200ms"), (350, "350ms")];
         let active_hover = hover_opts.iter().position(|(v, _)| *v == self.snapshot.config.island.hover_delay_ms).unwrap_or(2);
@@ -1168,6 +1173,13 @@ impl DashboardState {
         let active_cd = cd_opts.iter().position(|(v, _)| *v == self.snapshot.config.prayer.countdown_minutes).unwrap_or(2);
         let cd_actions: Vec<(&str, DashAction)> = cd_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetCountdown(*v))).collect();
         self.draw_segmented_row(rt, brush, x, y + 50.0, w, 50.0, "Countdown Sholat", "Hitung mundur di samping pill sebelum waktu sholat", &cd_actions, active_cd);
+        brush.SetColor(&color(DASH_BORDER, 1.0));
+        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 100.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 100.0 }, brush, 1.0, None);
+
+        let fm_opts = [(15u32, "15m"), (25, "25m"), (45, "45m"), (50, "50m")];
+        let active_fm = fm_opts.iter().position(|(v, _)| *v == self.snapshot.config.island.focus_minutes).unwrap_or(1);
+        let fm_actions: Vec<(&str, DashAction)> = fm_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetFocusMinutes(*v))).collect();
+        self.draw_segmented_row(rt, brush, x, y + 100.0, w, 50.0, "Durasi Fokus", "Timer Pomodoro default di tab Fokus Dynamic Island", &fm_actions, active_fm);
         y += bot_h + 12.0;
 
         self.draw_status_note(rt, brush, x, y, w)
@@ -1483,12 +1495,13 @@ impl DashboardState {
 
         let items = [
             ("Buka Otomatis & Pintasan", "Arahkan kursor ke Island untuk langsung membuka Kalender (atau Musik saat lagu diputar). Tekan Win+Alt+I untuk toggle manual, Tab untuk berpindah tombol, Enter atau Space untuk memilih, dan Esc untuk menutup."),
-            ("Navigasi Ikon & Tab Musik Dinamis", "Gunakan bar ikon di bawah Island untuk berpindah Kalender, Sholat, Cuaca, Notifikasi, dan Kontrol. Tab Musik muncul otomatis di paling kiri hanya saat ada media yang sedang diputar."),
+            ("Navigasi Ikon & Tab Musik Dinamis", "Gunakan bar ikon di bawah Island untuk berpindah Kalender, Sholat, Fokus, Cuaca, Notifikasi, dan Kontrol. Tab Musik muncul otomatis di paling kiri hanya saat ada media yang sedang diputar."),
+            ("Tugas Kalender & Timer Fokus", "Di tab Kalender, klik tanggal lalu ketik di kotak Tambah tugas dan tekan Enter (tersimpan lokal di tasks.json). Di tab Fokus, pilih durasi 15m/25m/45m/50m lalu Mulai; sisa waktu tampil di pill."),
             ("Anti-Salah Klik & Area Aman Bawah", "Area di luar bentuk pill selalu tembus klik langsung ke aplikasi di bawahnya. Saat Island terbuka, ada jarak aman ekstra di sekitar tepi bawah agar tidak langsung tertutup ketika kursor turun sedikit."),
             ("Meredam Banner Ganda Windows", "Setelah Sparse Package aktif, buka Windows Settings > System > Notifications, lalu matikan Show notification banners hanya untuk aplikasi yang ingin tampil di Lily-Land."),
         ];
         for (title, body) in items {
-            let ch = 84.0;
+            let ch = 82.0;
             self.draw_card_box(rt, brush, x, y, w, ch);
             self.draw_text(rt, title, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK);
             self.draw_text(rt, body, &self.fmt_row_sub_wrap, D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 16.0, bottom: y + ch - 10.0 }, brush, DASH_INK_SECONDARY);

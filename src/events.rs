@@ -116,15 +116,17 @@ pub enum ExpandedTab {
     Music,
     Calendar,
     Prayer,
+    Focus,
     Weather,
     Notifications,
     Controls,
 }
 
 impl ExpandedTab {
-    pub const BASE_TABS: [ExpandedTab; 5] = [
+    pub const BASE_TABS: [ExpandedTab; 6] = [
         ExpandedTab::Calendar,
         ExpandedTab::Prayer,
+        ExpandedTab::Focus,
         ExpandedTab::Weather,
         ExpandedTab::Notifications,
         ExpandedTab::Controls,
@@ -135,6 +137,7 @@ impl ExpandedTab {
             ExpandedTab::Music => "Musik",
             ExpandedTab::Calendar => "Kalender",
             ExpandedTab::Prayer => "Sholat",
+            ExpandedTab::Focus => "Fokus",
             ExpandedTab::Weather => "Cuaca",
             ExpandedTab::Notifications => "Notif",
             ExpandedTab::Controls => "Kontrol",
@@ -155,6 +158,13 @@ pub enum UiAction {
     CalendarNextMonth,
     CalendarSelectDate(chrono::NaiveDate),
     CalendarResetToday,
+    CalendarFocusTaskInput,
+    CalendarToggleTask(u64),
+    CalendarDeleteTask(u64),
+    FocusStartPause,
+    FocusReset,
+    FocusSetPreset(u32),
+    DismissFocusAlert,
     RefreshWeather,
     ControlToggleDarkMode,
     ControlToggleMute,

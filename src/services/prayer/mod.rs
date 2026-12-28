@@ -297,7 +297,7 @@ fn run_prayer_worker(
 }
 
 #[cfg(windows)]
-fn play_gentle_chime() {
+pub fn play_gentle_chime() {
     use windows::Win32::System::Diagnostics::Debug::MessageBeep;
     use windows::Win32::UI::WindowsAndMessaging::MB_ICONASTERISK;
     unsafe {
@@ -306,7 +306,7 @@ fn play_gentle_chime() {
 }
 
 #[cfg(not(windows))]
-fn play_gentle_chime() {}
+pub fn play_gentle_chime() {}
 
 #[cfg(test)]
 mod tests {
