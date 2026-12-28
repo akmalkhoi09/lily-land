@@ -49,6 +49,7 @@ pub const ACCENT_EMERALD: u32 = 0x34D399;
 pub const TEXT_ON_ACCENT: u32 = 0x0A0A0C;
 pub const ACCENT_AMBER: u32 = 0xFBBF24;
 pub const TEXT_ERROR: u32 = 0xFCA5A5;
+pub const SURFACE_MUTED_RED: u32 = 0x2B1418;
 pub const SKY_BG: u32 = 0x0E121B;
 
 fn color(hex: u32, alpha: f32) -> D2D1_COLOR_F {
@@ -83,6 +84,7 @@ pub struct HitRegion {
 pub struct RenderFrameOutput {
     pub pill_rect: D2D_RECT_F,
     pub corner_radius: f32,
+    pub side_rect: Option<(D2D_RECT_F, f32)>,
     pub hits: Vec<HitRegion>,
     pub sliders: Vec<SliderTrack>,
 }
@@ -93,6 +95,8 @@ pub struct IslandRenderer {
     fmt_body: IDWriteTextFormat,
     fmt_body_med: IDWriteTextFormat,
     fmt_lyric_active: IDWriteTextFormat,
+    fmt_lyric_dim: IDWriteTextFormat,
+    fmt_lyric_wrap: IDWriteTextFormat,
     fmt_heading: IDWriteTextFormat,
     fmt_temp_xl: IDWriteTextFormat,
     fmt_meta: IDWriteTextFormat,
@@ -145,7 +149,9 @@ impl IslandRenderer {
             fmt_clock: make_fmt(12.5, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, c, false)?,
             fmt_body: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
             fmt_body_med: make_fmt(12.5, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
-            fmt_lyric_active: make_fmt(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
+            fmt_lyric_active: make_fmt(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, c, false)?,
+            fmt_lyric_dim: make_fmt(12.0, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_CENTER, c, false)?,
+            fmt_lyric_wrap: make_fmt(11.5, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_CENTER, c, true)?,
             fmt_heading: make_fmt(14.0, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
             fmt_temp_xl: make_fmt(38.0, DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
             fmt_meta: make_fmt(11.0, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_TEXT_ALIGNMENT_LEADING, c, false)?,
@@ -230,6 +236,7 @@ impl IslandRenderer {
 
         let mut hits: Vec<HitRegion> = Vec::new();
         let mut sliders: Vec<SliderTrack> = Vec::new();
+        let mut side_rect: Option<(D2D_RECT_F, f32)> = None;
         let art_bmp = state
             .media
             .as_ref()
@@ -408,11 +415,58 @@ impl IslandRenderer {
                     self.draw_expanded(ctx, d2d_factory, dw, pill_rect, state, tab, art_bmp.as_ref(), now, now_dt, reduced_motion, &mut hits, &mut sliders, &brush);
                 }
             }
+
+            // Detached mic-mute toggle bubble beside the Island while a call/capture is active.
+            if state.config.island.show_mic_toggle && state.controls.mic_active {
+                let (sz, gap, top) = if state.expanded {
+                    (34.0_f32, 8.0_f32, pill_rect.top + 8.0)
+                } else {
+                    let s = pill_h.clamp(22.0, 34.0);
+                    let g = if state.current_mode == IslandMode::Slim { 6.0 } else { 8.0 };
+                    (s, g, (pill_rect.top + pill_rect.bottom - s) * 0.5)
+                };
+                let left = pill_rect.right + gap;
+                if left + sz <= win_w - 2.0 {
+                    let sr = D2D_RECT_F {
+                        left,
+                        top,
+                        right: left + sz,
+                        bottom: top + sz,
+                    };
+                    let srad = sz * 0.5;
+                    let srr = D2D1_ROUNDED_RECT { rect: sr, radiusX: srad, radiusY: srad };
+                    let (bg_hex, bg_alpha, border_hex, icon_hex) = if state.controls.mic_muted {
+                        (SURFACE_MUTED_RED, 0.98, TEXT_ERROR, TEXT_ERROR)
+                    } else {
+                        (SURFACE_BASE, 0.97, ACCENT_EMERALD, ACCENT_EMERALD)
+                    };
+                    brush.SetColor(&color(bg_hex, bg_alpha));
+                    ctx.FillRoundedRectangle(&srr, &brush);
+                    brush.SetColor(&color(border_hex, 0.95));
+                    ctx.DrawRoundedRectangle(&srr, &brush, 1.3, None);
+                    draw_mic_icon(
+                        ctx,
+                        (sr.left + sr.right) * 0.5,
+                        (sr.top + sr.bottom) * 0.5,
+                        (sz * 0.036).clamp(0.76, 1.05),
+                        state.controls.mic_muted,
+                        &brush,
+                        icon_hex,
+                    );
+                    hits.push(HitRegion {
+                        rect: sr,
+                        action: UiAction::ControlToggleMicMute,
+                        is_interactive: true,
+                    });
+                    side_rect = Some((sr, srad));
+                }
+            }
         }
 
         RenderFrameOutput {
             pill_rect,
             corner_radius: radius,
+            side_rect,
             hits,
             sliders,
         }
@@ -628,12 +682,12 @@ impl IslandRenderer {
         hits.push(HitRegion { rect: btn_pp, action: UiAction::MediaPlayPause, is_interactive: true });
         hits.push(HitRegion { rect: btn_next, action: UiAction::MediaNext, is_interactive: true });
 
-        // Prominent 3-line synced lyrics pane.
+        // Prominent 3-line centered synced lyrics pane.
         let pos_ms = m.current_position_ms(now);
         let lyrics_top = art_rect.bottom + 14.0;
         match &state.lyrics {
             LyricsState::Loading => {
-                self.draw_text(ctx, "Mencari lirik di LRCLIB...", &self.fmt_meta, D2D_RECT_F { top: lyrics_top, bottom: lyrics_top + 28.0, ..body }, brush, TEXT_SECONDARY);
+                self.draw_text(ctx, "Mencari lirik di LRCLIB...", &self.fmt_meta_center, D2D_RECT_F { top: lyrics_top, bottom: lyrics_top + 28.0, ..body }, brush, TEXT_SECONDARY);
             }
             LyricsState::Synced(track) => {
                 let active = active_line_index(&track.synced, pos_ms).unwrap_or(0);
@@ -641,7 +695,7 @@ impl IslandRenderer {
                 let mut ly = lyrics_top;
                 for i in start..(start + 3).min(track.synced.len()) {
                     let is_cur = i == active;
-                    let fmt = if is_cur { &self.fmt_lyric_active } else { &self.fmt_body };
+                    let fmt = if is_cur { &self.fmt_lyric_active } else { &self.fmt_lyric_dim };
                     let col = if is_cur { TEXT_PRIMARY } else { TEXT_SECONDARY };
                     self.draw_text(ctx, &track.synced[i].text, fmt, D2D_RECT_F { top: ly, bottom: ly + 26.0, ..body }, brush, col);
                     ly += 27.0;
@@ -649,13 +703,13 @@ impl IslandRenderer {
             }
             LyricsState::Plain(text) => {
                 let snippet: String = text.lines().take(3).collect::<Vec<_>>().join(" / ");
-                self.draw_text(ctx, &snippet, &self.fmt_meta_wrap, D2D_RECT_F { top: lyrics_top, bottom: body.bottom - 26.0, ..body }, brush, TEXT_SECONDARY);
+                self.draw_text(ctx, &snippet, &self.fmt_lyric_wrap, D2D_RECT_F { top: lyrics_top, bottom: body.bottom - 26.0, ..body }, brush, TEXT_SECONDARY);
             }
             LyricsState::NotFound => {
-                self.draw_text(ctx, "Lirik tidak ditemukan untuk lagu ini.", &self.fmt_meta, D2D_RECT_F { top: lyrics_top, bottom: lyrics_top + 28.0, ..body }, brush, TEXT_MUTED);
+                self.draw_text(ctx, "Lirik tidak ditemukan untuk lagu ini.", &self.fmt_meta_center, D2D_RECT_F { top: lyrics_top, bottom: lyrics_top + 28.0, ..body }, brush, TEXT_MUTED);
             }
             LyricsState::Error(err) => {
-                self.draw_text(ctx, &format!("Lirik gagal dimuat: {err}"), &self.fmt_meta_wrap, D2D_RECT_F { top: lyrics_top, bottom: body.bottom - 26.0, ..body }, brush, TEXT_ERROR);
+                self.draw_text(ctx, &format!("Lirik gagal dimuat: {err}"), &self.fmt_lyric_wrap, D2D_RECT_F { top: lyrics_top, bottom: body.bottom - 26.0, ..body }, brush, TEXT_ERROR);
             }
             LyricsState::Idle => {}
         }
@@ -1197,13 +1251,21 @@ impl IslandRenderer {
         let cs = &state.controls;
         let gap = 8.0;
 
-        // Row 1: Wi-Fi, Bluetooth, Mode Gelap.
+        // Row 1: Wi-Fi, Bluetooth, Mode Gelap, Mikrofon.
         let r1_h = 46.0;
-        let r1_w = (body.right - body.left - gap * 2.0) / 3.0;
+        let r1_w = (body.right - body.left - gap * 3.0) / 4.0;
+        let mic_sub = if cs.mic_muted {
+            "Bisu"
+        } else if cs.mic_active {
+            cs.mic_app.as_deref().unwrap_or("Aktif")
+        } else {
+            "Siap"
+        };
         let tiles1 = [
             ("Wi-Fi", cs.wifi_label.as_str(), cs.wifi_label != "Terputus", UiAction::ControlOpenWifi),
             ("Bluetooth", "Pengaturan", false, UiAction::ControlOpenBluetooth),
             ("Mode Gelap", if cs.dark_mode { "Nyala" } else { "Mati" }, cs.dark_mode, UiAction::ControlToggleDarkMode),
+            ("Mikrofon", mic_sub, cs.mic_muted || cs.mic_active, UiAction::ControlToggleMicMute),
         ];
         for (i, (title, sub, active, act)) in tiles1.into_iter().enumerate() {
             let x = body.left + i as f32 * (r1_w + gap);
@@ -1461,6 +1523,92 @@ unsafe fn draw_gear_icon(ctx: &ID2D1DeviceContext, cx: f32, cy: f32, brush: &ID2
     ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: cx, y: cy }, radiusX: 1.8, radiusY: 1.8 }, brush);
 }
 
+unsafe fn draw_mic_icon(
+    ctx: &ID2D1DeviceContext,
+    cx: f32,
+    cy: f32,
+    s: f32,
+    muted: bool,
+    brush: &ID2D1SolidColorBrush,
+    hex: u32,
+) {
+    brush.SetColor(&color(hex, 1.0));
+    // Capsule body
+    ctx.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: D2D_RECT_F {
+                left: cx - 2.6 * s,
+                top: cy - 6.2 * s,
+                right: cx + 2.6 * s,
+                bottom: cy + 1.0 * s,
+            },
+            radiusX: 2.6 * s,
+            radiusY: 2.6 * s,
+        },
+        brush,
+    );
+    // U-cradle arc around bottom
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx - 4.8 * s, y: cy - 1.2 * s },
+        D2D_POINT_2F { x: cx - 4.8 * s, y: cy + 0.6 * s },
+        brush,
+        1.4 * s,
+        None,
+    );
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx + 4.8 * s, y: cy - 1.2 * s },
+        D2D_POINT_2F { x: cx + 4.8 * s, y: cy + 0.6 * s },
+        brush,
+        1.4 * s,
+        None,
+    );
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx - 4.8 * s, y: cy + 0.6 * s },
+        D2D_POINT_2F { x: cx - 2.6 * s, y: cy + 3.2 * s },
+        brush,
+        1.4 * s,
+        None,
+    );
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx + 4.8 * s, y: cy + 0.6 * s },
+        D2D_POINT_2F { x: cx + 2.6 * s, y: cy + 3.2 * s },
+        brush,
+        1.4 * s,
+        None,
+    );
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx - 2.6 * s, y: cy + 3.2 * s },
+        D2D_POINT_2F { x: cx + 2.6 * s, y: cy + 3.2 * s },
+        brush,
+        1.4 * s,
+        None,
+    );
+    // Stem + base
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx, y: cy + 3.2 * s },
+        D2D_POINT_2F { x: cx, y: cy + 6.2 * s },
+        brush,
+        1.4 * s,
+        None,
+    );
+    ctx.DrawLine(
+        D2D_POINT_2F { x: cx - 2.8 * s, y: cy + 6.2 * s },
+        D2D_POINT_2F { x: cx + 2.8 * s, y: cy + 6.2 * s },
+        brush,
+        1.4 * s,
+        None,
+    );
+    if muted {
+        ctx.DrawLine(
+            D2D_POINT_2F { x: cx - 6.0 * s, y: cy - 6.0 * s },
+            D2D_POINT_2F { x: cx + 6.0 * s, y: cy + 6.0 * s },
+            brush,
+            1.7 * s,
+            None,
+        );
+    }
+}
+
 unsafe fn draw_weather_icon(
     ctx: &ID2D1DeviceContext,
     icon: WeatherIcon,
@@ -1605,6 +1753,7 @@ mod tests {
         assert!(contrast_ratio(TEXT_ON_ACCENT, ACCENT_EMERALD) >= 4.5);
         assert!(contrast_ratio(ACCENT_AMBER, SURFACE_BASE) >= 4.5);
         assert!(contrast_ratio(TEXT_ERROR, SURFACE_BASE) >= 4.5);
+        assert!(contrast_ratio(TEXT_ERROR, SURFACE_MUTED_RED) >= 4.5);
         assert!(contrast_ratio(BORDER_CONTROL, SURFACE_BASE) >= 3.0);
         assert!(contrast_ratio(TEXT_PRIMARY, SURFACE_ELEVATED) >= 4.5);
         assert!(contrast_ratio(TEXT_SECONDARY, SURFACE_ELEVATED) >= 4.5);

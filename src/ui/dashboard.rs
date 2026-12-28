@@ -152,6 +152,7 @@ enum DashAction {
     TogglePrayerFullscreen,
     ToggleAutoSlim,
     ToggleHoverToExpand,
+    ToggleShowMicToggle,
     ToggleNotificationsEnabled,
     ToggleAutoStart,
     SetHoverDelay(u64),
@@ -709,6 +710,11 @@ impl DashboardState {
                     !self.snapshot.config.island.hover_to_expand;
                 self.persist_config(None);
             }
+            DashAction::ToggleShowMicToggle => {
+                self.snapshot.config.island.show_mic_toggle =
+                    !self.snapshot.config.island.show_mic_toggle;
+                self.persist_config(None);
+            }
             DashAction::ToggleNotificationsEnabled => {
                 self.snapshot.config.notifications.enabled =
                     !self.snapshot.config.notifications.enabled;
@@ -1144,10 +1150,11 @@ impl DashboardState {
             ("Pengingat Sholat saat Fullscreen", "Tetap tampil singkat ketika masuk waktu sholat", cfg.island.prayer_override_fullscreen, DashAction::TogglePrayerFullscreen),
             ("Mengecil Otomatis", "Jadi kapsul jam kecil saat browser atau jendela maximized aktif", cfg.island.auto_slim_on_maximized, DashAction::ToggleAutoSlim),
             ("Buka Otomatis saat Hover", "Arahkan kursor ke Island untuk langsung membuka Kalender atau Musik", cfg.island.hover_to_expand, DashAction::ToggleHoverToExpand),
+            ("Tombol Mic saat Call", "Tampilkan tombol bisukan mikrofon di sebelah Island saat panggilan aktif", cfg.island.show_mic_toggle, DashAction::ToggleShowMicToggle),
             ("Notifikasi Windows di Island", "Tangkap banner dari WhatsApp, Discord, dan aplikasi lain", cfg.notifications.enabled, DashAction::ToggleNotificationsEnabled),
             ("Jalankan saat Windows Nyala", "Aktif otomatis di tray saat masuk Windows", cfg.general.auto_start, DashAction::ToggleAutoStart),
         ];
-        let row_h = 46.0;
+        let row_h = 43.0;
         let group_h = row_h * rows.len() as f32;
         self.draw_card_box(rt, brush, x, y, w, group_h);
         for (i, (title, sub, on, action)) in rows.into_iter().enumerate() {
@@ -1497,6 +1504,7 @@ impl DashboardState {
             ("Buka Otomatis & Pintasan", "Arahkan kursor ke Island untuk langsung membuka Kalender (atau Musik saat lagu diputar). Tekan Win+Alt+I untuk toggle manual, Tab untuk berpindah tombol, Enter atau Space untuk memilih, dan Esc untuk menutup."),
             ("Navigasi Ikon & Tab Musik Dinamis", "Gunakan bar ikon di bawah Island untuk berpindah Kalender, Sholat, Fokus, Cuaca, Notifikasi, dan Kontrol. Tab Musik muncul otomatis di paling kiri hanya saat ada media yang sedang diputar."),
             ("Tugas Kalender & Timer Fokus", "Di tab Kalender, klik tanggal lalu ketik di kotak Tambah tugas dan tekan Enter (tersimpan lokal di tasks.json). Di tab Fokus, pilih durasi 15m/25m/45m/50m lalu Mulai; sisa waktu tampil di pill."),
+            ("Tombol Mic Otomatis saat Call", "Saat Zoom, WhatsApp, Discord, Teams, atau browser memakai mikrofon, tombol bulat Mic muncul di sebelah kanan Island untuk bisukan/nyalakan mikrofon tanpa mengganggu tab."),
             ("Anti-Salah Klik & Area Aman Bawah", "Area di luar bentuk pill selalu tembus klik langsung ke aplikasi di bawahnya. Saat Island terbuka, ada jarak aman ekstra di sekitar tepi bawah agar tidak langsung tertutup ketika kursor turun sedikit."),
             ("Meredam Banner Ganda Windows", "Setelah Sparse Package aktif, buka Windows Settings > System > Notifications, lalu matikan Show notification banners hanya untuk aplikasi yang ingin tampil di Lily-Land."),
         ];

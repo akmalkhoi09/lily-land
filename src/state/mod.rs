@@ -13,7 +13,7 @@ use spring::Spring;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub const MAX_WINDOW_WIDTH: i32 = 484;
+pub const MAX_WINDOW_WIDTH: i32 = 560;
 pub const MAX_WINDOW_HEIGHT: i32 = 286;
 pub const PRAYER_ALERT_DURATION: Duration = Duration::from_secs(6);
 pub const FOCUS_ALERT_DURATION: Duration = Duration::from_secs(6);

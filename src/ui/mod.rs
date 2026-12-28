@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARA
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
     CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, ScreenToClient, SetWindowRgn,
-    RGN_AND,
+    RGN_AND, RGN_OR,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -71,7 +71,8 @@ pub struct AppController {
 
     last_pill_rect: D2D_RECT_F,
     last_pill_radius: f32,
-    last_rgn_key: Option<(i32, i32, i32, i32, i32, bool)>,
+    last_side_rect: Option<(D2D_RECT_F, f32)>,
+    last_rgn_key: Option<((i32, i32, i32, i32, i32), bool, Option<(i32, i32, i32, i32, i32)>)>,
     last_window_y: i32,
     last_hits: Vec<HitRegion>,
     last_sliders: Vec<SliderTrack>,
@@ -108,11 +109,11 @@ fn os_reduced_motion() -> bool {
     !anim_enabled.as_bool()
 }
 
-fn pill_region_key(
+fn rect_region_key(
     rect: D2D_RECT_F,
     radius: f32,
     is_notch: bool,
-) -> (i32, i32, i32, i32, i32, bool) {
+) -> (i32, i32, i32, i32, i32) {
     let l = (rect.left.floor() as i32 - 1).max(0);
     let t = if is_notch {
         0
@@ -122,29 +123,36 @@ fn pill_region_key(
     let r = rect.right.ceil() as i32 + 2;
     let b = rect.bottom.ceil() as i32 + 2;
     let rad = radius.ceil() as i32;
-    (l, t, r, b, rad, is_notch)
+    (l, t, r, b, rad)
 }
 
-fn apply_pill_window_region(hwnd: HWND, key: (i32, i32, i32, i32, i32, bool)) {
-    let (l, t, r, b, rad, is_notch) = key;
+fn apply_pill_window_region(
+    hwnd: HWND,
+    key: ((i32, i32, i32, i32, i32), bool, Option<(i32, i32, i32, i32, i32)>),
+) {
+    let ((l, t, r, b, rad), is_notch, side_key) = key;
     let diam = (rad * 2).max(2);
     unsafe {
-        if is_notch {
+        let main_rgn = if is_notch {
             let rr = CreateRoundRectRgn(l, t - rad, r, b, diam, diam);
             let clip = CreateRectRgn(l, t, r, b);
             let combined = CreateRectRgn(0, 0, 1, 1);
             CombineRgn(combined, rr, clip, RGN_AND);
             let _ = DeleteObject(rr);
             let _ = DeleteObject(clip);
-            // Windows takes ownership of `combined` on success.
-            if SetWindowRgn(hwnd, combined, false) == 0 {
-                let _ = DeleteObject(combined);
-            }
+            combined
         } else {
-            let rgn = CreateRoundRectRgn(l, t, r, b, diam, diam);
-            if SetWindowRgn(hwnd, rgn, false) == 0 {
-                let _ = DeleteObject(rgn);
-            }
+            CreateRoundRectRgn(l, t, r, b, diam, diam)
+        };
+        if let Some((sl, st, sr, sb, srad)) = side_key {
+            let sdiam = (srad * 2).max(2);
+            let side_rgn = CreateRoundRectRgn(sl, st, sr, sb, sdiam, sdiam);
+            CombineRgn(main_rgn, main_rgn, side_rgn, RGN_OR);
+            let _ = DeleteObject(side_rgn);
+        }
+        // Windows takes ownership of `main_rgn` on success.
+        if SetWindowRgn(hwnd, main_rgn, false) == 0 {
+            let _ = DeleteObject(main_rgn);
         }
     }
 }
@@ -294,10 +302,13 @@ impl AppController {
         );
         self.last_pill_rect = out.pill_rect;
         self.last_pill_radius = out.corner_radius;
+        self.last_side_rect = out.side_rect;
         self.last_hits = out.hits;
         self.last_sliders = out.sliders;
 
-        let rgn_key = pill_region_key(out.pill_rect, out.corner_radius, flush_top);
+        let main_key = rect_region_key(out.pill_rect, out.corner_radius, flush_top);
+        let side_key = out.side_rect.map(|(sr, srad)| rect_region_key(sr, srad, false));
+        let rgn_key = (main_key, flush_top, side_key);
         if self.last_rgn_key != Some(rgn_key) {
             apply_pill_window_region(self.hwnd, rgn_key);
             self.last_rgn_key = Some(rgn_key);
@@ -468,6 +479,10 @@ impl AppController {
             UiAction::RefreshWeather => self.weather_svc.refresh_now(),
             UiAction::ControlToggleDarkMode => self.controls_svc.send(ControlCommand::ToggleDarkMode),
             UiAction::ControlToggleMute => self.controls_svc.send(ControlCommand::ToggleMute),
+            UiAction::ControlToggleMicMute => {
+                self.state.controls.mic_muted = !self.state.controls.mic_muted;
+                self.controls_svc.send(ControlCommand::ToggleMicMute);
+            }
             UiAction::ControlOpenWifi => self.controls_svc.send(ControlCommand::OpenWifi),
             UiAction::ControlOpenBluetooth => self.controls_svc.send(ControlCommand::OpenBluetooth),
             UiAction::ControlOpenNightLight => self.controls_svc.send(ControlCommand::OpenNightLight),
@@ -723,6 +738,7 @@ pub fn run_app(
         notif_svc,
         last_pill_rect: D2D_RECT_F::default(),
         last_pill_radius: 15.0,
+        last_side_rect: None,
         last_rgn_key: None,
         last_window_y: y,
         last_hits: Vec::new(),
@@ -822,12 +838,17 @@ unsafe extern "system" fn island_wnd_proc(
                 if !ctrl.state.visible {
                     return false;
                 }
-                point_in_rounded_rect(
+                let in_main = point_in_rounded_rect(
                     pt.x as f32,
                     pt.y as f32,
                     ctrl.last_pill_rect,
                     ctrl.last_pill_radius,
-                )
+                );
+                let in_side = ctrl
+                    .last_side_rect
+                    .map(|(sr, srad)| point_in_rounded_rect(pt.x as f32, pt.y as f32, sr, srad))
+                    .unwrap_or(false);
+                in_main || in_side
             });
             return LRESULT(if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize });
         }
@@ -854,6 +875,7 @@ unsafe extern "system" fn island_wnd_proc(
         }
         WM_MOUSEMOVE => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             APP_CTX.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(ctrl) = b.as_mut() {
@@ -875,6 +897,19 @@ unsafe extern "system" fn island_wnd_proc(
                             };
                             let _ = TrackMouseEvent(&mut tme);
                             ctrl.hover_tracking = true;
+                        }
+                        let on_pill = point_in_rounded_rect(
+                            x,
+                            y,
+                            ctrl.last_pill_rect,
+                            ctrl.last_pill_radius,
+                        );
+                        if !on_pill {
+                            if ctrl.hover_timer_armed {
+                                let _ = KillTimer(hwnd, TIMER_HOVER);
+                                ctrl.hover_timer_armed = false;
+                            }
+                            return;
                         }
                         if !ctrl.hover_timer_armed
                             && !ctrl.state.expanded

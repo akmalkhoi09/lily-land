@@ -168,6 +168,7 @@ pub enum UiAction {
     RefreshWeather,
     ControlToggleDarkMode,
     ControlToggleMute,
+    ControlToggleMicMute,
     ControlOpenWifi,
     ControlOpenBluetooth,
     ControlOpenNightLight,

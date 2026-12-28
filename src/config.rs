@@ -49,6 +49,7 @@ pub struct IslandConfig {
     pub top_offset_px: i32,
     pub hover_delay_ms: u64,
     pub hover_to_expand: bool,
+    pub show_mic_toggle: bool,
     pub focus_minutes: u32,
     pub hide_in_fullscreen: bool,
     pub prayer_override_fullscreen: bool,
@@ -65,6 +66,7 @@ impl Default for IslandConfig {
             top_offset_px: 6,
             hover_delay_ms: 200,
             hover_to_expand: true,
+            show_mic_toggle: true,
             focus_minutes: 25,
             hide_in_fullscreen: true,
             prayer_override_fullscreen: true,
@@ -376,6 +378,7 @@ mod tests {
         assert!(loaded.island.show_date_in_standby);
         assert!(loaded.island.auto_slim_on_maximized);
         assert!(loaded.island.hover_to_expand);
+        assert!(loaded.island.show_mic_toggle);
         assert_eq!(loaded.island.focus_minutes, 25);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
