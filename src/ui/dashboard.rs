@@ -14,12 +14,14 @@ use std::thread;
 use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{HGLOBAL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D1_ALPHA_MODE_IGNORE, D2D1_PIXEL_FORMAT, D2D_POINT_2F, D2D_RECT_F, D2D_SIZE_U,
+    D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT, D2D_POINT_2F,
+    D2D_RECT_F, D2D_SIZE_U,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DRAW_TEXT_OPTIONS_CLIP,
-    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
+    D2D1CreateFactory, ID2D1Bitmap, ID2D1Factory, ID2D1HwndRenderTarget, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+    D2D1_BITMAP_PROPERTIES, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_ELLIPSE,
+    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_HWND_RENDER_TARGET_PROPERTIES,
     D2D1_PRESENT_OPTIONS_NONE, D2D1_RENDER_TARGET_PROPERTIES, D2D1_ROUNDED_RECT,
 };
 use windows::Win32::Graphics::DirectWrite::{
@@ -230,6 +232,9 @@ struct DashboardState {
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
     rt: Option<ID2D1HwndRenderTarget>,
+    brand_bitmap: Option<ID2D1Bitmap>,
+    small_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
+    big_icon: windows::Win32::UI::WindowsAndMessaging::HICON,
     fmt_title: IDWriteTextFormat,
     fmt_brand: IDWriteTextFormat,
     fmt_nav: IDWriteTextFormat,
@@ -420,8 +425,17 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         return;
     }
 
-    // Blend native Windows 11 titlebar with Clearday surface (#FCFCFE).
+    // Blend native Windows 11 titlebar with Clearday surface (#FCFCFE) and set crisp Emerald Lily icons.
+    let big_icon = crate::ui::tray::load_app_icon(32);
+    let small_icon = crate::ui::tray::load_app_icon(16);
     unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON};
+        if !big_icon.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
+        }
+        if !small_icon.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
+        }
         let dark_mode: i32 = 0;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -560,6 +574,9 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         d2d_factory,
         dwrite_factory,
         rt: None,
+        brand_bitmap: None,
+        small_icon,
+        big_icon,
         fmt_title,
         fmt_brand,
         fmt_nav,
@@ -1085,29 +1102,100 @@ impl DashboardState {
 
             let res = rt.EndDraw(None, None);
             if res.is_err() {
+                self.brand_bitmap = None;
                 self.rt = None;
             }
         }
     }
 
+    fn ensure_brand_bitmap(&mut self, rt: &ID2D1RenderTarget) -> Option<ID2D1Bitmap> {
+        if let Some(bmp) = &self.brand_bitmap {
+            return Some(bmp.clone());
+        }
+        const BRAND_LOGO_PNG: &[u8] = include_bytes!("../../packaging/assets/Square150x150Logo.png");
+        use windows::Win32::Graphics::Imaging::{
+            CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
+            WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
+        };
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+
+        unsafe {
+            let wic: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+            let stream = wic.CreateStream().ok()?;
+            stream.InitializeFromMemory(BRAND_LOGO_PNG).ok()?;
+            let decoder = wic
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+                .ok()?;
+            let frame = decoder.GetFrame(0).ok()?;
+            let conv = wic.CreateFormatConverter().ok()?;
+            conv.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .ok()?;
+            let mut w = 0u32;
+            let mut h = 0u32;
+            conv.GetSize(&mut w, &mut h).ok()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            let stride = w.checked_mul(4)?;
+            let mut buf = vec![0u8; stride.checked_mul(h)? as usize];
+            conv.CopyPixels(std::ptr::null(), stride, &mut buf).ok()?;
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let bmp = rt
+                .CreateBitmap(
+                    D2D_SIZE_U { width: w, height: h },
+                    Some(buf.as_ptr() as *const _),
+                    stride,
+                    &props,
+                )
+                .ok()?;
+            self.brand_bitmap = Some(bmp.clone());
+            Some(bmp)
+        }
+    }
+
     unsafe fn draw_sidebar(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, h: f32) {
         let mark = D2D_RECT_F { left: 18.0, top: 22.0, right: 52.0, bottom: 56.0 };
-        brush.SetColor(&color(DASH_PRIMARY, 1.0));
-        rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mark, radiusX: 10.0, radiusY: 10.0 }, brush);
-        brush.SetColor(&color(DASH_INK_ON_DARK, 1.0));
-        rt.FillRoundedRectangle(
-            &D2D1_ROUNDED_RECT {
-                rect: D2D_RECT_F { left: mark.left + 6.0, top: mark.top + 12.0, right: mark.right - 6.0, bottom: mark.bottom - 12.0 },
-                radiusX: 5.0,
-                radiusY: 5.0,
-            },
-            brush,
-        );
-        brush.SetColor(&color(DASH_TINT, 1.0));
-        rt.FillEllipse(
-            &D2D1_ELLIPSE { point: D2D_POINT_2F { x: mark.right - 11.0, y: (mark.top + mark.bottom) * 0.5 }, radiusX: 2.6, radiusY: 2.6 },
-            brush,
-        );
+        if let Some(bmp) = self.ensure_brand_bitmap(rt) {
+            rt.DrawBitmap(
+                &bmp,
+                Some(&mark),
+                1.0,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        } else {
+            brush.SetColor(&color(DASH_PRIMARY, 1.0));
+            rt.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: mark, radiusX: 10.0, radiusY: 10.0 }, brush);
+            brush.SetColor(&color(DASH_INK_ON_DARK, 1.0));
+            rt.FillRoundedRectangle(
+                &D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F { left: mark.left + 6.0, top: mark.top + 12.0, right: mark.right - 6.0, bottom: mark.bottom - 12.0 },
+                    radiusX: 5.0,
+                    radiusY: 5.0,
+                },
+                brush,
+            );
+            brush.SetColor(&color(DASH_TINT, 1.0));
+            rt.FillEllipse(
+                &D2D1_ELLIPSE { point: D2D_POINT_2F { x: mark.right - 11.0, y: (mark.top + mark.bottom) * 0.5 }, radiusX: 2.6, radiusY: 2.6 },
+                brush,
+            );
+        }
 
         self.draw_text(rt, "Lily-Land", &self.fmt_brand, D2D_RECT_F { left: 64.0, top: 22.0, right: SIDEBAR_W - 12.0, bottom: 42.0 }, brush, DASH_INK);
         self.draw_text(rt, "v0.1.0", &self.fmt_meta, D2D_RECT_F { left: 64.0, top: 40.0, right: SIDEBAR_W - 12.0, bottom: 56.0 }, brush, DASH_INK_SECONDARY);
@@ -1344,7 +1432,7 @@ impl DashboardState {
         let rec_h = 84.0;
         self.draw_card_box(rt, brush, x, y, w, rec_h);
         self.draw_text(rt, "Pemulihan Taskbar Windows", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 14.0, right: x + w - 220.0, bottom: y + 36.0 }, brush, DASH_INK);
-        self.draw_text(rt, "Jika proses pernah ditutup paksa, jalankan lily-land.exe --restore-taskbar.", &self.fmt_row_sub_wrap, D2D_RECT_F { left: x + 16.0, top: y + 38.0, right: x + w - 220.0, bottom: y + 74.0 }, brush, DASH_INK_SECONDARY);
+        self.draw_text(rt, "Watchdog otomatis memulihkan taskbar jika aplikasi crash. Cadangan CLI: lily-land.exe --restore-taskbar.", &self.fmt_row_sub_wrap, D2D_RECT_F { left: x + 16.0, top: y + 38.0, right: x + w - 220.0, bottom: y + 74.0 }, brush, DASH_INK_SECONDARY);
         self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + w - 208.0, top: y + 25.0, right: x + w - 16.0, bottom: y + 59.0 }, "Kembalikan Taskbar", true, DashAction::RestoreWindowsTaskbar);
         y += rec_h + 12.0;
 
@@ -2143,7 +2231,14 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_DESTROY => {
             DASH_STATE.with(|c| {
                 if let Some(mut s) = c.borrow_mut().take() {
+                    s.brand_bitmap = None;
                     s.rt = None;
+                    if !s.small_icon.0.is_null() {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(s.small_icon);
+                    }
+                    if !s.big_icon.0.is_null() {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(s.big_icon);
+                    }
                 }
             });
             return LRESULT(0);

@@ -101,10 +101,11 @@ impl Drop for TrayIcon {
     }
 }
 
-pub fn create_simple_tray_icon() -> HICON {
+pub fn load_app_icon(size_px: i32) -> HICON {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR};
 
+    let sz = size_px.max(16);
     unsafe {
         if let Ok(hmod) = GetModuleHandleW(None) {
             // Load without LR_SHARED so callers calling DestroyIcon own the handle safely.
@@ -112,8 +113,8 @@ pub fn create_simple_tray_icon() -> HICON {
                 hmod,
                 PCWSTR(1 as *const u16),
                 IMAGE_ICON,
-                32,
-                32,
+                sz,
+                sz,
                 LR_DEFAULTCOLOR,
             ) {
                 if !handle.0.is_null() {
@@ -122,7 +123,16 @@ pub fn create_simple_tray_icon() -> HICON {
             }
         }
     }
+    create_fallback_icon()
+}
 
+pub fn create_simple_tray_icon() -> HICON {
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    let sz = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+    load_app_icon(sz)
+}
+
+fn create_fallback_icon() -> HICON {
     use windows::Win32::Graphics::Gdi::{
         CreateBitmap, DeleteObject,
     };

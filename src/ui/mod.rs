@@ -865,6 +865,7 @@ pub fn run_app(
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(island_wnd_proc),
         hInstance: hinstance.into(),
+        hIcon: tray::load_app_icon(32),
         lpszClassName: PCWSTR(class_name.as_ptr()),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         ..Default::default()
@@ -1570,8 +1571,8 @@ unsafe extern "system" fn island_wnd_proc(
         }
         other => {
             APP_CTX.with(|cell| {
-                if let Ok(b) = cell.try_borrow() {
-                    if let Some(ctrl) = b.as_ref() {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
                         if ctrl.taskbar_created_msg != 0 && other == ctrl.taskbar_created_msg {
                             ctrl.tray.re_add();
                             ctrl.taskbar_guard.reapply_if_hidden();

@@ -178,9 +178,57 @@ pub fn compute_restored_work_area(
     }
 }
 
+pub fn parse_watchdog_args<I: IntoIterator<Item = String>>(
+    args: I,
+) -> Option<(u32, Option<[i32; 4]>)> {
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        if arg == "--watchdog" {
+            let pid = it.next()?.parse::<u32>().ok()?;
+            let l = it.next().and_then(|s| s.parse::<i32>().ok());
+            let t = it.next().and_then(|s| s.parse::<i32>().ok());
+            let r = it.next().and_then(|s| s.parse::<i32>().ok());
+            let b = it.next().and_then(|s| s.parse::<i32>().ok());
+            let wa = match (l, t, r, b) {
+                (Some(l), Some(t), Some(r), Some(b)) => Some([l, t, r, b]),
+                _ => None,
+            };
+            return Some((pid, wa));
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+pub fn run_taskbar_watchdog(parent_pid: u32, saved_work_area: Option<[i32; 4]>) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE,
+    };
+
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, parent_pid) {
+            if !handle.is_invalid() && !handle.0.is_null() {
+                let _ = WaitForSingleObject(handle, INFINITE);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+    set_windows_taskbar_hidden(false);
+    if let Some(wa) = saved_work_area {
+        apply_work_area(wa, true);
+    } else {
+        restore_work_area_from_taskbar();
+    }
+}
+
+#[cfg(not(windows))]
+pub fn run_taskbar_watchdog(_parent_pid: u32, _saved_work_area: Option<[i32; 4]>) {}
+
 pub struct TaskbarGuard {
     hidden: bool,
     saved_work_area: Option<[i32; 4]>,
+    watchdog: Option<std::process::Child>,
 }
 
 impl Default for TaskbarGuard {
@@ -194,7 +242,36 @@ impl TaskbarGuard {
         Self {
             hidden: false,
             saved_work_area: None,
+            watchdog: None,
         }
+    }
+
+    fn stop_watchdog(&mut self) {
+        if let Some(mut child) = self.watchdog.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+
+    fn start_watchdog(&mut self) {
+        self.stop_watchdog();
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.arg("--watchdog").arg(std::process::id().to_string());
+        if let Some(wa) = self.saved_work_area {
+            cmd.arg(wa[0].to_string())
+                .arg(wa[1].to_string())
+                .arg(wa[2].to_string())
+                .arg(wa[3].to_string());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        self.watchdog = cmd.spawn().ok();
     }
 
     pub fn sync(&mut self, want_hidden: bool) {
@@ -203,6 +280,7 @@ impl TaskbarGuard {
                 self.saved_work_area = capture_restore_work_area();
                 set_windows_taskbar_hidden(true);
                 expand_work_area_full_screen();
+                self.start_watchdog();
             } else {
                 set_windows_taskbar_hidden(false);
                 if let Some(wa) = self.saved_work_area.take() {
@@ -210,15 +288,19 @@ impl TaskbarGuard {
                 } else {
                     restore_work_area_from_taskbar();
                 }
+                self.stop_watchdog();
             }
             self.hidden = want_hidden;
         }
     }
 
-    pub fn reapply_if_hidden(&self) {
+    pub fn reapply_if_hidden(&mut self) {
         if self.hidden {
             set_windows_taskbar_hidden(true);
             expand_work_area_full_screen();
+            if self.watchdog.is_none() {
+                self.start_watchdog();
+            }
         }
     }
 
@@ -229,6 +311,7 @@ impl TaskbarGuard {
         } else {
             restore_work_area_from_taskbar();
         }
+        self.stop_watchdog();
         self.hidden = false;
     }
 }
@@ -244,6 +327,7 @@ impl Drop for TaskbarGuard {
             }
             self.hidden = false;
         }
+        self.stop_watchdog();
     }
 }
 
@@ -880,6 +964,30 @@ mod tests {
         assert_eq!(
             compute_restored_work_area(1920, 1080, [1856, 0, 1920, 1080]),
             [0, 0, 1856, 1080]
+        );
+    }
+
+    #[test]
+    fn parse_watchdog_args_handles_pid_and_optional_work_area() {
+        assert_eq!(
+            parse_watchdog_args(
+                ["lily-land.exe", "--watchdog", "4321", "0", "0", "1920", "1032"]
+                    .into_iter()
+                    .map(String::from)
+            ),
+            Some((4321, Some([0, 0, 1920, 1032])))
+        );
+        assert_eq!(
+            parse_watchdog_args(["lily-land.exe", "--watchdog", "99"].into_iter().map(String::from)),
+            Some((99, None))
+        );
+        assert_eq!(
+            parse_watchdog_args(["lily-land.exe", "--minimized"].into_iter().map(String::from)),
+            None
+        );
+        assert_eq!(
+            parse_watchdog_args(["lily-land.exe", "--watchdog", "bad"].into_iter().map(String::from)),
+            None
         );
     }
 }

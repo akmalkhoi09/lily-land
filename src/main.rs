@@ -69,6 +69,11 @@ fn main() {
         return;
     }
 
+    if let Some((pid, wa)) = services::dock::parse_watchdog_args(std::env::args()) {
+        services::dock::run_taskbar_watchdog(pid, wa);
+        return;
+    }
+
     #[cfg(windows)]
     let _instance = match acquire_single_instance() {
         Some(guard) => guard,
