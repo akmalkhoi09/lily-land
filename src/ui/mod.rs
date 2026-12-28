@@ -1,0 +1,739 @@
+pub mod dcomp;
+pub mod renderer;
+pub mod settings;
+pub mod tray;
+
+use crate::config::{config_path, AppConfig};
+use crate::events::{AppEvent, ExpandedTab, MediaCommand, NotificationCommand, UiAction};
+use crate::services::lyrics::{LyricsRequest, LyricsService, LyricsState};
+use crate::services::notifications::NotificationService;
+use crate::services::prayer::PrayerService;
+use crate::services::smtc::SmtcService;
+use crate::state::{IslandMode, IslandState, PrayerAlert, PrayerLoadState, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH};
+use chrono::Local;
+use dcomp::DCompContext;
+use renderer::{HitRegion, IslandRenderer};
+use std::cell::RefCell;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::Instant;
+use tray::{TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RELOAD_CONFIG, CMD_TOGGLE_EXPAND, WM_TRAYICON};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
+use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_WIN,
+    TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow,
+    SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN,
+    SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
+    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+
+const HOTKEY_TOGGLE_ID: i32 = 1;
+const TIMER_ANIM: usize = 1;
+const TIMER_TICK: usize = 2;
+const TIMER_HOVER: usize = 3;
+
+pub struct AppController {
+    hwnd: HWND,
+    state: IslandState,
+    dcomp: DCompContext,
+    renderer: IslandRenderer,
+    _tray: TrayIcon,
+    app_tx: Sender<AppEvent>,
+    app_rx: Receiver<AppEvent>,
+    lyrics_svc: LyricsService,
+    prayer_svc: PrayerService,
+    smtc_svc: SmtcService,
+    notif_svc: NotificationService,
+
+    last_pill_rect: D2D_RECT_F,
+    last_pill_radius: f32,
+    last_hits: Vec<HitRegion>,
+    last_frame_at: Instant,
+    anim_timer_running: bool,
+    hover_tracking: bool,
+    hover_timer_armed: bool,
+    last_clock_min: u32,
+}
+
+thread_local! {
+    static APP_CTX: RefCell<Option<Box<AppController>>> = const { RefCell::new(None) };
+}
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn os_reduced_motion() -> bool {
+    let mut anim_enabled = BOOL(1);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETCLIENTAREAANIMATION,
+            0,
+            Some(&mut anim_enabled as *mut _ as *mut _),
+            Default::default(),
+        );
+    }
+    !anim_enabled.as_bool()
+}
+
+fn point_in_rect(x: f32, y: f32, r: D2D_RECT_F) -> bool {
+    x >= r.left && x <= r.right && y >= r.top && y <= r.bottom
+}
+
+fn point_in_rounded_rect(x: f32, y: f32, r: D2D_RECT_F, radius: f32) -> bool {
+    if !point_in_rect(x, y, r) {
+        return false;
+    }
+    let rad = radius.min((r.right - r.left) * 0.5).min((r.bottom - r.top) * 0.5);
+    let cx = if x < r.left + rad {
+        r.left + rad
+    } else if x > r.right - rad {
+        r.right - rad
+    } else {
+        return true;
+    };
+    let cy = if y < r.top + rad {
+        r.top + rad
+    } else if y > r.bottom - rad {
+        r.bottom - rad
+    } else {
+        return true;
+    };
+    let dx = x - cx;
+    let dy = y - cy;
+    dx * dx + dy * dy <= rad * rad
+}
+
+impl AppController {
+    fn reduced_motion(&self) -> bool {
+        self.state
+            .config
+            .island
+            .reduced_motion
+            .unwrap_or_else(os_reduced_motion)
+    }
+
+    fn needs_anim_timer(&self) -> bool {
+        let springs_moving = !self.state.width_spring.is_settled()
+            || !self.state.height_spring.is_settled()
+            || !self.state.radius_spring.is_settled();
+        let eq_active = self.state.visible
+            && !self.reduced_motion()
+            && self.state.is_media_playing()
+            && matches!(
+                self.state.current_mode,
+                IslandMode::CompactMusic | IslandMode::SplitMusicPrayer | IslandMode::Expanded(ExpandedTab::Music)
+            );
+        springs_moving || eq_active
+    }
+
+    fn sync_anim_timer(&mut self) {
+        let want = self.needs_anim_timer();
+        if want && !self.anim_timer_running {
+            self.last_frame_at = Instant::now();
+            unsafe {
+                SetTimer(self.hwnd, TIMER_ANIM, 16, None);
+            }
+            self.anim_timer_running = true;
+        } else if !want && self.anim_timer_running {
+            unsafe {
+                let _ = KillTimer(self.hwnd, TIMER_ANIM);
+            }
+            self.anim_timer_running = false;
+        }
+    }
+
+    fn render_now(&mut self) {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_frame_at).as_secs_f32();
+        self.last_frame_at = now;
+        let reduced = self.reduced_motion();
+        let _ = self.state.step_animations(dt, reduced);
+
+        if !self.state.visible {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+            self.sync_anim_timer();
+            return;
+        }
+
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+        }
+
+        self.dcomp.begin_draw();
+        let out = self.renderer.render(
+            &self.dcomp.d2d_ctx,
+            &self.dcomp.dwrite_factory,
+            self.dcomp.width as f32,
+            &self.state,
+            now,
+            reduced,
+        );
+        self.last_pill_rect = out.pill_rect;
+        self.last_pill_radius = out.corner_radius;
+        self.last_hits = out.hits;
+
+        if let Ok(device_lost) = self.dcomp.end_draw_and_present() {
+            if device_lost {
+                self.renderer.invalidate_gpu();
+                if let Ok(new_dcomp) = DCompContext::new(
+                    self.hwnd,
+                    MAX_WINDOW_WIDTH as u32,
+                    MAX_WINDOW_HEIGHT as u32,
+                ) {
+                    self.dcomp = new_dcomp;
+                }
+            }
+        }
+        self.sync_anim_timer();
+    }
+
+    fn apply_config(&mut self, cfg: AppConfig, warn: Option<String>) {
+        self.prayer_svc.update_config(cfg.prayer.clone());
+        self.smtc_svc.update_ignored_apps(cfg.media.ignored_apps.clone());
+        self.notif_svc.update_ignored_apps(cfg.notifications.ignored_apps.clone());
+
+        let top_offset = cfg.island.top_offset_px;
+        self.state.config = cfg;
+        self.state.config_warning = warn;
+
+        unsafe {
+            let sw = GetSystemMetrics(SM_CXSCREEN);
+            let x = (sw - MAX_WINDOW_WIDTH) / 2;
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                x,
+                top_offset,
+                MAX_WINDOW_WIDTH,
+                MAX_WINDOW_HEIGHT,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        let now_dt = Local::now().naive_local();
+        self.state.sync_targets(now_dt, Instant::now());
+        self.render_now();
+    }
+
+    fn dispatch_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::ToggleExpand => {
+                self.state.toggle_expand();
+                if self.state.expanded {
+                    unsafe {
+                        let _ = SetForegroundWindow(self.hwnd);
+                    }
+                }
+            }
+            UiAction::Collapse => self.state.collapse(),
+            UiAction::SwitchTab(tab) => {
+                self.state.active_tab = tab;
+                self.state.expanded = true;
+            }
+            UiAction::SwapSplitFocus => {
+                self.state.active_tab = ExpandedTab::Prayer;
+                self.state.expanded = true;
+                self.state.focused_control_index = Some(1);
+            }
+            UiAction::MediaPlayPause => self.smtc_svc.send(MediaCommand::PlayPause),
+            UiAction::MediaPrev => self.smtc_svc.send(MediaCommand::Previous),
+            UiAction::MediaNext => self.smtc_svc.send(MediaCommand::Next),
+            UiAction::DismissPrayerAlert => self.state.dismiss_prayer_alert(),
+            UiAction::DismissNotification(id) => {
+                self.state.dismiss_toast();
+                self.notif_svc.send(NotificationCommand::Dismiss(id));
+            }
+            UiAction::ClickNotification {
+                id,
+                app_id,
+                app_name,
+            } => {
+                self.state.dismiss_toast();
+                self.notif_svc.send(NotificationCommand::FocusApp { app_id, app_name });
+                self.notif_svc.send(NotificationCommand::Dismiss(id));
+            }
+            UiAction::OpenSettings => {
+                settings::open_settings_window(
+                    self.state.config.clone(),
+                    &self.state.notification_access,
+                    self.app_tx.clone(),
+                );
+            }
+        }
+        let now_dt = Local::now().naive_local();
+        self.state.sync_targets(now_dt, Instant::now());
+        self.render_now();
+    }
+
+    fn drain_events(&mut self) {
+        let mut dirty = false;
+        let now = Instant::now();
+        let now_local = Local::now();
+        let now_dt = now_local.naive_local();
+
+        while let Ok(ev) = self.app_rx.try_recv() {
+            match ev {
+                AppEvent::ConfigReloaded(cfg, warn) => {
+                    self.apply_config(cfg, warn);
+                    dirty = true;
+                }
+                AppEvent::MediaUpdated(media) => {
+                    if let Some(m) = &media {
+                        let key = m.track_key();
+                        if self.state.config.media.lyrics_enabled
+                            && !m.title.trim().is_empty()
+                            && key != self.state.lyrics_track_key
+                        {
+                            self.state.lyrics_track_key = key.clone();
+                            self.state.lyrics = LyricsState::Loading;
+                            self.lyrics_svc.request(LyricsRequest {
+                                track_key: key,
+                                artist: m.artist.clone(),
+                                title: m.title.clone(),
+                                duration_secs: m.duration_ms / 1000,
+                            });
+                        }
+                    } else {
+                        self.state.lyrics_track_key.clear();
+                        self.state.lyrics = LyricsState::Idle;
+                    }
+                    self.state.media = media;
+                    dirty = true;
+                }
+                AppEvent::LyricsUpdated { track_key, state } => {
+                    if track_key == self.state.lyrics_track_key {
+                        self.state.lyrics = state;
+                        dirty = true;
+                    }
+                }
+                AppEvent::PrayerScheduleUpdated {
+                    today,
+                    tomorrow,
+                    source,
+                    error,
+                } => {
+                    self.state.prayer = PrayerLoadState::Ready {
+                        today,
+                        tomorrow,
+                        source,
+                        warning: error,
+                    };
+                    dirty = true;
+                }
+                AppEvent::PrayerArrived { name, time } => {
+                    self.state.prayer_alert = Some(PrayerAlert {
+                        name,
+                        time,
+                        shown_at: now,
+                        dismissed: false,
+                    });
+                    dirty = true;
+                }
+                AppEvent::NotificationAccessChanged(access) => {
+                    self.state.notification_access = access;
+                    dirty = true;
+                }
+                AppEvent::NotificationReceived(item) => {
+                    if self.state.config.notifications.enabled {
+                        self.state.push_notification(item, now);
+                        dirty = true;
+                    }
+                }
+                AppEvent::FullscreenChanged(fs) => {
+                    self.state.fullscreen = fs;
+                    if fs {
+                        self.state.collapse();
+                    }
+                    dirty = true;
+                }
+            }
+        }
+
+        let cur_min = now_local.format("%M").to_string().parse::<u32>().unwrap_or(0);
+        if cur_min != self.last_clock_min {
+            self.last_clock_min = cur_min;
+            dirty = true;
+        }
+        if self.state.sync_targets(now_dt, now) {
+            dirty = true;
+        }
+        if dirty || self.needs_anim_timer() {
+            self.render_now();
+        }
+    }
+}
+
+pub fn run_app(
+    config: AppConfig,
+    config_warning: Option<String>,
+    app_tx: Sender<AppEvent>,
+    app_rx: Receiver<AppEvent>,
+    lyrics_svc: LyricsService,
+    prayer_svc: PrayerService,
+    smtc_svc: SmtcService,
+    notif_svc: NotificationService,
+) -> isize {
+    let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
+    let class_name = wide("LilyLandIsland");
+
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(island_wnd_proc),
+        hInstance: hinstance.into(),
+        lpszClassName: PCWSTR(class_name.as_ptr()),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        ..Default::default()
+    };
+    unsafe {
+        let _ = RegisterClassW(&wc);
+    }
+
+    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
+    let x = (sw - MAX_WINDOW_WIDTH) / 2;
+    let y = config.island.top_offset_px;
+    let title = wide("Lily-Land");
+
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            PCWSTR(class_name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WS_POPUP,
+            x,
+            y,
+            MAX_WINDOW_WIDTH,
+            MAX_WINDOW_HEIGHT,
+            None,
+            None,
+            hinstance,
+            None,
+        )
+        .expect("create island window")
+    };
+
+    let dcomp = DCompContext::new(hwnd, MAX_WINDOW_WIDTH as u32, MAX_WINDOW_HEIGHT as u32)
+        .expect("DirectComposition initialization failed");
+    let renderer = IslandRenderer::new(&dcomp.dwrite_factory).expect("DirectWrite renderer failed");
+    let tray = TrayIcon::new(hwnd);
+
+    let state = IslandState::new(config, config_warning);
+    let ctrl = Box::new(AppController {
+        hwnd,
+        state,
+        dcomp,
+        renderer,
+        _tray: tray,
+        app_tx,
+        app_rx,
+        lyrics_svc,
+        prayer_svc,
+        smtc_svc,
+        notif_svc,
+        last_pill_rect: D2D_RECT_F::default(),
+        last_pill_radius: 15.0,
+        last_hits: Vec::new(),
+        last_frame_at: Instant::now(),
+        anim_timer_running: false,
+        hover_tracking: false,
+        hover_timer_armed: false,
+        last_clock_min: 99,
+    });
+
+    APP_CTX.with(|cell| {
+        *cell.borrow_mut() = Some(ctrl);
+    });
+
+    // Spawn fullscreen watcher with the newly created HWND.
+    let _ = crate::services::fullscreen::spawn_fullscreen_watcher(
+        hwnd.0 as isize,
+        APP_CTX.with(|c| c.borrow().as_ref().unwrap().app_tx.clone()),
+    );
+
+    unsafe {
+        let _ = RegisterHotKey(
+            hwnd,
+            HOTKEY_TOGGLE_ID,
+            HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0),
+            b'I' as u32,
+        );
+        SetTimer(hwnd, TIMER_TICK, 150, None);
+    }
+
+    APP_CTX.with(|cell| {
+        if let Some(c) = cell.borrow_mut().as_mut() {
+            c.render_now();
+        }
+    });
+
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if settings::handle_settings_dialog_message(&msg) {
+                continue;
+            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
+    }
+
+    APP_CTX.with(|cell| {
+        cell.borrow_mut().take();
+    });
+    hwnd.0 as isize
+}
+
+fn handle_menu_cmd(ctrl: &mut AppController, cmd: usize) {
+    match cmd {
+        CMD_TOGGLE_EXPAND => ctrl.dispatch_action(UiAction::ToggleExpand),
+        CMD_OPEN_SETTINGS => ctrl.dispatch_action(UiAction::OpenSettings),
+        CMD_RELOAD_CONFIG => {
+            let (cfg, warn) = AppConfig::load_or_create(&config_path());
+            ctrl.apply_config(cfg, warn);
+        }
+        CMD_QUIT => unsafe { PostQuitMessage(0) },
+        _ => {}
+    }
+}
+
+unsafe extern "system" fn island_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => {
+            let screen_x = (lparam.0 as i32) & 0xFFFF;
+            let screen_y = ((lparam.0 as i32) >> 16) & 0xFFFF;
+            let mut pt = POINT {
+                x: screen_x as i16 as i32,
+                y: screen_y as i16 as i32,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let inside = APP_CTX.with(|cell| {
+                let Ok(borrow) = cell.try_borrow() else {
+                    return false;
+                };
+                let Some(ctrl) = borrow.as_ref() else {
+                    return false;
+                };
+                if !ctrl.state.visible {
+                    return false;
+                }
+                point_in_rounded_rect(
+                    pt.x as f32,
+                    pt.y as f32,
+                    ctrl.last_pill_rect,
+                    ctrl.last_pill_radius,
+                )
+            });
+            return LRESULT(if inside { HTCLIENT as isize } else { HTTRANSPARENT as isize });
+        }
+        WM_SETCURSOR => {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let interactive = APP_CTX.with(|cell| {
+                let Ok(borrow) = cell.try_borrow() else {
+                    return false;
+                };
+                let Some(ctrl) = borrow.as_ref() else {
+                    return false;
+                };
+                ctrl.last_hits
+                    .iter()
+                    .any(|h| h.is_interactive && point_in_rect(pt.x as f32, pt.y as f32, h.rect))
+            });
+            let cursor = LoadCursorW(None, if interactive { IDC_HAND } else { IDC_ARROW });
+            if let Ok(c) = cursor {
+                SetCursor(c);
+            }
+            return LRESULT(1);
+        }
+        WM_MOUSEMOVE => {
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        if !ctrl.hover_tracking {
+                            let mut tme = TRACKMOUSEEVENT {
+                                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                                dwFlags: TME_LEAVE,
+                                hwndTrack: hwnd,
+                                dwHoverTime: 0,
+                            };
+                            let _ = TrackMouseEvent(&mut tme);
+                            ctrl.hover_tracking = true;
+                        }
+                        if !ctrl.hover_timer_armed && !ctrl.state.expanded && !ctrl.state.hover_active {
+                            ctrl.hover_timer_armed = true;
+                            let delay = ctrl.state.config.island.hover_delay_ms.max(50) as u32;
+                            SetTimer(hwnd, TIMER_HOVER, delay, None);
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE => {
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        ctrl.hover_tracking = false;
+                        if ctrl.hover_timer_armed {
+                            let _ = KillTimer(hwnd, TIMER_HOVER);
+                            ctrl.hover_timer_armed = false;
+                        }
+                        if ctrl.state.hover_active {
+                            ctrl.state.hover_active = false;
+                            let now_dt = Local::now().naive_local();
+                            ctrl.state.sync_targets(now_dt, Instant::now());
+                            ctrl.render_now();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let action = APP_CTX.with(|cell| {
+                let Ok(b) = cell.try_borrow() else {
+                    return None;
+                };
+                let ctrl = b.as_ref()?;
+                ctrl.last_hits
+                    .iter()
+                    .find(|h| point_in_rect(x, y, h.rect))
+                    .map(|h| h.action.clone())
+            });
+            if let Some(act) = action {
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            ctrl.dispatch_action(act);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_RBUTTONUP => {
+            if let Some(cmd) = TrayIcon::show_context_menu(hwnd) {
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            handle_menu_cmd(ctrl, cmd);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_TRAYICON => {
+            let ev = (lparam.0 as u32) & 0xFFFF;
+            if ev == WM_RBUTTONUP {
+                if let Some(cmd) = TrayIcon::show_context_menu(hwnd) {
+                    APP_CTX.with(|cell| {
+                        if let Ok(mut b) = cell.try_borrow_mut() {
+                            if let Some(ctrl) = b.as_mut() {
+                                handle_menu_cmd(ctrl, cmd);
+                            }
+                        }
+                    });
+                }
+            } else if ev == WM_LBUTTONDOWN {
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            ctrl.dispatch_action(UiAction::ToggleExpand);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            if wparam.0 as i32 == HOTKEY_TOGGLE_ID {
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            ctrl.dispatch_action(UiAction::ToggleExpand);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u16;
+            let shift = unsafe {
+                (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT.0 as i32) as u16)
+                    & 0x8000
+                    != 0
+            };
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        if vk == VK_ESCAPE.0 {
+                            ctrl.dispatch_action(UiAction::Collapse);
+                        } else if vk == VK_TAB.0 {
+                            ctrl.state.move_focus(if shift { -1 } else { 1 });
+                            ctrl.render_now();
+                        } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
+                            if let Some(act) = ctrl.state.activate_focused() {
+                                ctrl.dispatch_action(act);
+                            }
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_TIMER => {
+            let id = wparam.0;
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        if id == TIMER_ANIM {
+                            ctrl.render_now();
+                        } else if id == TIMER_TICK {
+                            ctrl.drain_events();
+                        } else if id == TIMER_HOVER {
+                            let _ = KillTimer(hwnd, TIMER_HOVER);
+                            ctrl.hover_timer_armed = false;
+                            if ctrl.hover_tracking && !ctrl.state.expanded {
+                                ctrl.state.hover_active = true;
+                                let now_dt = Local::now().naive_local();
+                                ctrl.state.sync_targets(now_dt, Instant::now());
+                                ctrl.render_now();
+                            }
+                        }
+                    }
+                }
+            });
+            let _ = RECT::default();
+            return LRESULT(0);
+        }
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            return LRESULT(0);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}

@@ -1,0 +1,141 @@
+use crate::config::AppConfig;
+use crate::services::lyrics::LyricsState;
+use crate::services::notifications::NotificationAccessState;
+use crate::services::prayer::{DailyPrayerSchedule, PrayerSource};
+use chrono::NaiveDateTime;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlaybackStatus {
+    Stopped,
+    Paused,
+    Playing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlbumArt {
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+}
+
+#[derive(Debug, Clone)]
+pub struct MediaSnapshot {
+    pub app_id: String,
+    pub title: String,
+    pub artist: String,
+    pub status: PlaybackStatus,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub updated_at: Instant,
+    pub art: Option<AlbumArt>,
+}
+
+impl MediaSnapshot {
+    pub fn track_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.artist.trim().to_lowercase(),
+            self.title.trim().to_lowercase(),
+            self.duration_ms / 1000
+        )
+    }
+
+    pub fn current_position_ms(&self, now: Instant) -> u64 {
+        let elapsed = if self.status == PlaybackStatus::Playing {
+            now.saturating_duration_since(self.updated_at).as_millis() as u64
+        } else {
+            0
+        };
+        let pos = self.position_ms.saturating_add(elapsed);
+        if self.duration_ms > 0 {
+            pos.min(self.duration_ms)
+        } else {
+            pos
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotificationItem {
+    pub id: u32,
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub received_at: NaiveDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    ConfigReloaded(AppConfig, Option<String>),
+    MediaUpdated(Option<MediaSnapshot>),
+    LyricsUpdated {
+        track_key: String,
+        state: LyricsState,
+    },
+    PrayerScheduleUpdated {
+        today: DailyPrayerSchedule,
+        tomorrow: DailyPrayerSchedule,
+        source: PrayerSource,
+        error: Option<String>,
+    },
+    PrayerArrived {
+        name: crate::services::prayer::PrayerName,
+        time: chrono::NaiveTime,
+    },
+    NotificationAccessChanged(NotificationAccessState),
+    NotificationReceived(NotificationItem),
+    FullscreenChanged(bool),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MediaCommand {
+    PlayPause,
+    Next,
+    Previous,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotificationCommand {
+    Dismiss(u32),
+    FocusApp { app_id: String, app_name: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpandedTab {
+    Music,
+    Prayer,
+    Notifications,
+}
+
+impl ExpandedTab {
+    pub const ALL: [ExpandedTab; 3] = [
+        ExpandedTab::Music,
+        ExpandedTab::Prayer,
+        ExpandedTab::Notifications,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExpandedTab::Music => "Musik",
+            ExpandedTab::Prayer => "Sholat",
+            ExpandedTab::Notifications => "Notif",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UiAction {
+    ToggleExpand,
+    Collapse,
+    SwitchTab(ExpandedTab),
+    SwapSplitFocus,
+    MediaPlayPause,
+    MediaPrev,
+    MediaNext,
+    DismissPrayerAlert,
+    DismissNotification(u32),
+    ClickNotification { id: u32, app_id: String, app_name: String },
+    OpenSettings,
+}

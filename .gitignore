@@ -1,0 +1,6 @@
+/target
+*.pdb
+*.cer
+*.pfx
+*.msix
+*.log
