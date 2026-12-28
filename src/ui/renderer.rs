@@ -37,14 +37,19 @@ use windows::Foundation::Numerics::Matrix3x2;
 
 // Palette from DESIGN.md (WCAG 2.x verified by unit test below).
 pub const SURFACE_BASE: u32 = 0x0A0A0C;
+pub const SURFACE_GLASS_TINT: u32 = 0x0B0C10;
+pub const SURFACE_GLASS_ALPHA: f32 = 0.74;
+pub const BORDER_GLASS_RIM: u32 = 0xFFFFFF;
+pub const BORDER_GLASS_RIM_ALPHA: f32 = 0.22;
+pub const BORDER_GLASS_TOP_SHEEN_ALPHA: f32 = 0.14;
 pub const SURFACE_ELEVATED: u32 = 0x16161A;
 pub const SURFACE_ACTIVE_PILL: u32 = 0x24242B;
 pub const SURFACE_ACCENT_TINT: u32 = 0x132E27;
 pub const BORDER_HAIRLINE: u32 = 0x2A2A32;
 pub const BORDER_CONTROL: u32 = 0x6E6E7A;
 pub const TEXT_PRIMARY: u32 = 0xF5F5F7;
-pub const TEXT_SECONDARY: u32 = 0xA8A8B3;
-pub const TEXT_MUTED: u32 = 0x8E8E9A;
+pub const TEXT_SECONDARY: u32 = 0xC6C6D0;
+pub const TEXT_MUTED: u32 = 0xBDBDC8;
 pub const ACCENT_EMERALD: u32 = 0x34D399;
 pub const TEXT_ON_ACCENT: u32 = 0x0A0A0C;
 pub const ACCENT_AMBER: u32 = 0xFBBF24;
@@ -108,6 +113,7 @@ pub struct IslandRenderer {
     art_key: String,
     art_bitmap: Option<ID2D1Bitmap>,
     started_at: Instant,
+    elevated_alpha: f32,
 }
 
 impl IslandRenderer {
@@ -163,6 +169,7 @@ impl IslandRenderer {
             art_key: String::new(),
             art_bitmap: None,
             started_at: Instant::now(),
+            elevated_alpha: 1.0,
         })
     }
 
@@ -216,7 +223,9 @@ impl IslandRenderer {
         state: &IslandState,
         now: Instant,
         reduced_motion: bool,
+        glass_active: bool,
     ) -> RenderFrameOutput {
+        self.elevated_alpha = if glass_active { 0.88 } else { 1.0 };
         let now_local = Local::now();
         let now_dt = now_local.naive_local();
         let is_notch = state.config.island.style == IslandStyle::FlushNotch;
@@ -243,7 +252,12 @@ impl IslandRenderer {
             .and_then(|m| self.ensure_art_bitmap(ctx, &m.track_key(), m.art.as_ref()));
 
         unsafe {
-            let brush = ID2D1RenderTarget::CreateSolidColorBrush(ctx, &color(SURFACE_BASE, 0.97), None)
+            let (shell_hex, shell_alpha) = if glass_active {
+                (SURFACE_GLASS_TINT, SURFACE_GLASS_ALPHA)
+            } else {
+                (SURFACE_BASE, 0.97)
+            };
+            let brush = ID2D1RenderTarget::CreateSolidColorBrush(ctx, &color(shell_hex, shell_alpha), None)
                 .expect("solid brush");
 
             let border_hex = if state.current_mode == IslandMode::PrayerAlert {
@@ -253,14 +267,37 @@ impl IslandRenderer {
             } else {
                 BORDER_HAIRLINE
             };
+            let use_glass_rim = glass_active && border_hex == BORDER_HAIRLINE;
+            let (rim_hex, rim_alpha) = if use_glass_rim {
+                (BORDER_GLASS_RIM, BORDER_GLASS_RIM_ALPHA)
+            } else {
+                (border_hex, 1.0)
+            };
 
             if flush_top {
-                draw_flush_notch(ctx, d2d_factory, pill_rect, radius, &brush, border_hex);
+                draw_flush_notch(ctx, d2d_factory, pill_rect, radius, &brush, rim_hex, rim_alpha, use_glass_rim);
             } else {
                 let rr = D2D1_ROUNDED_RECT { rect: pill_rect, radiusX: radius, radiusY: radius };
                 ctx.FillRoundedRectangle(&rr, &brush);
-                brush.SetColor(&color(border_hex, 1.0));
-                ctx.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+                if use_glass_rim {
+                    let ir = inset(pill_rect, 0.5, 0.5);
+                    let irad = (radius - 0.5).max(1.0);
+                    brush.SetColor(&color(rim_hex, rim_alpha));
+                    ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: ir, radiusX: irad, radiusY: irad }, &brush, 1.0, None);
+                    if pill_rect.right - pill_rect.left > radius * 2.0 + 4.0 {
+                        brush.SetColor(&color(BORDER_GLASS_RIM, BORDER_GLASS_TOP_SHEEN_ALPHA));
+                        ctx.DrawLine(
+                            D2D_POINT_2F { x: pill_rect.left + radius, y: pill_rect.top + 1.0 },
+                            D2D_POINT_2F { x: pill_rect.right - radius, y: pill_rect.top + 1.0 },
+                            &brush,
+                            1.0,
+                            None,
+                        );
+                    }
+                } else {
+                    brush.SetColor(&color(rim_hex, rim_alpha));
+                    ctx.DrawRoundedRectangle(&rr, &brush, 1.0, None);
+                }
             }
 
             match state.current_mode {
@@ -353,7 +390,7 @@ impl IslandRenderer {
                         let left_rect = D2D_RECT_F { right: split_x - 6.0, ..pill_rect };
                         let right_rect = D2D_RECT_F { left: split_x + 4.0, top: pill_rect.top + 5.0, right: pill_rect.right - 6.0, bottom: pill_rect.bottom - 5.0 };
                         self.draw_compact_music(ctx, left_rect, state, art_bmp.as_ref(), now, reduced_motion, &brush);
-                        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+                        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
                         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: right_rect, radiusX: 14.0, radiusY: 14.0 }, &brush);
                         if let Some(ps) = ps {
                             let badge = format!("{} {}", ps.next_name.label(), format_countdown(ps.remaining_secs));
@@ -435,14 +472,17 @@ impl IslandRenderer {
                     };
                     let srad = sz * 0.5;
                     let srr = D2D1_ROUNDED_RECT { rect: sr, radiusX: srad, radiusY: srad };
-                    let (bg_hex, bg_alpha, border_hex, icon_hex) = if state.controls.mic_muted {
-                        (SURFACE_MUTED_RED, 0.98, TEXT_ERROR, TEXT_ERROR)
+                    let (bg_hex, bg_alpha, border_hex, border_alpha, icon_hex) = if state.controls.mic_muted {
+                        let a = if glass_active { 0.86 } else { 0.98 };
+                        (SURFACE_MUTED_RED, a, TEXT_ERROR, 0.95, TEXT_ERROR)
+                    } else if glass_active {
+                        (SURFACE_GLASS_TINT, SURFACE_GLASS_ALPHA, ACCENT_EMERALD, 0.85, ACCENT_EMERALD)
                     } else {
-                        (SURFACE_BASE, 0.97, ACCENT_EMERALD, ACCENT_EMERALD)
+                        (SURFACE_BASE, 0.97, ACCENT_EMERALD, 0.95, ACCENT_EMERALD)
                     };
                     brush.SetColor(&color(bg_hex, bg_alpha));
                     ctx.FillRoundedRectangle(&srr, &brush);
-                    brush.SetColor(&color(border_hex, 0.95));
+                    brush.SetColor(&color(border_hex, border_alpha));
                     ctx.DrawRoundedRectangle(&srr, &brush, 1.3, None);
                     draw_mic_icon(
                         ctx,
@@ -488,7 +528,7 @@ impl IslandRenderer {
         if let Some(bmp) = art_bmp {
             ID2D1RenderTarget::DrawBitmap(ctx, bmp, Some(&art_rect), 1.0, Default::default(), None);
         } else {
-            brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+            brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
             ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: art_rect, radiusX: 6.0, radiusY: 6.0 }, brush);
             brush.SetColor(&color(ACCENT_EMERALD, 1.0));
             ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: (art_rect.left + art_rect.right) * 0.5, y: (art_rect.top + art_rect.bottom) * 0.5 }, radiusX: 4.0, radiusY: 4.0 }, brush);
@@ -579,7 +619,7 @@ impl IslandRenderer {
             right: pill_rect.right - 14.0,
             bottom: nav_bottom,
         };
-        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: nav_rect, radiusX: 17.0, radiusY: 17.0 }, brush);
         brush.SetColor(&color(BORDER_HAIRLINE, 1.0));
         ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: nav_rect, radiusX: 17.0, radiusY: 17.0 }, brush, 1.0, None);
@@ -654,7 +694,7 @@ impl IslandRenderer {
         if let Some(bmp) = art_bmp {
             ID2D1RenderTarget::DrawBitmap(ctx, bmp, Some(&art_rect), 1.0, Default::default(), None);
         } else {
-            brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+            brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
             ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: art_rect, radiusX: 10.0, radiusY: 10.0 }, brush);
         }
 
@@ -668,7 +708,7 @@ impl IslandRenderer {
         let btn_prev = D2D_RECT_F { left: btn_pp.left - 38.0, top: cy - 15.0, right: btn_pp.left - 8.0, bottom: cy + 15.0 };
 
         // Circular bright Play/Pause button matching reference feel.
-        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: (btn_prev.left + btn_prev.right) * 0.5, y: cy }, radiusX: 14.0, radiusY: 14.0 }, brush);
         ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: (btn_next.left + btn_next.right) * 0.5, y: cy }, radiusX: 14.0, radiusY: 14.0 }, brush);
         brush.SetColor(&color(TEXT_PRIMARY, 1.0));
@@ -722,7 +762,7 @@ impl IslandRenderer {
         let bar_rect = D2D_RECT_F { left: bar_l, top: bar_y + 4.0, right: bar_r, bottom: bar_y + 8.0 };
         self.draw_tabular_text(ctx, dw, &format_mmss(pos_ms), &self.fmt_tiny_left, D2D_RECT_F { left: body.left, top: bar_y - 2.0, right: bar_l - 4.0, bottom: bar_y + 14.0 }, brush, TEXT_MUTED);
         self.draw_tabular_text(ctx, dw, &format_mmss(m.duration_ms), &self.fmt_meta_right, D2D_RECT_F { left: bar_r + 4.0, top: bar_y - 2.0, right: body.right, bottom: bar_y + 14.0 }, brush, TEXT_MUTED);
-        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_rect, radiusX: 2.0, radiusY: 2.0 }, brush);
         brush.SetColor(&color(ACCENT_EMERALD, 1.0));
         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { right: bar_rect.left + (bar_rect.right - bar_rect.left) * ratio, ..bar_rect }, radiusX: 2.0, radiusY: 2.0 }, brush);
@@ -864,7 +904,7 @@ impl IslandRenderer {
 
         // Compact prayer + weather strip.
         let strip = D2D_RECT_F { left: rx, top: body.top + 64.0, right: rx + rw, bottom: body.top + 86.0 };
-        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: strip, radiusX: 7.0, radiusY: 7.0 }, brush);
         let mut strip_parts: Vec<String> = Vec::new();
         if let Some(ps) = state.prayer_status(now_dt) {
@@ -918,7 +958,7 @@ impl IslandRenderer {
         // Bottom task input box.
         let inp_r = D2D_RECT_F { left: rx, top: body.bottom - 26.0, right: rx + rw, bottom: body.bottom - 1.0 };
         let inp_rr = D2D1_ROUNDED_RECT { rect: inp_r, radiusX: 8.0, radiusY: 8.0 };
-        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillRoundedRectangle(&inp_rr, brush);
         brush.SetColor(&color(if state.task_input_active { ACCENT_EMERALD } else { BORDER_CONTROL }, if state.task_input_active { 1.0 } else { 0.7 }));
         ctx.DrawRoundedRectangle(&inp_rr, brush, if state.task_input_active { 1.4 } else { 1.0 }, None);
@@ -1098,7 +1138,7 @@ impl IslandRenderer {
                     let cx = body.left + i as f32 * (cw + gap);
                     let cr = D2D_RECT_F { left: cx, top: cy_top, right: cx + cw, bottom: cy_bot };
                     let is_next = next_name == Some(*name);
-                    brush.SetColor(&color(if is_next { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, 1.0));
+                    brush.SetColor(&color(if is_next { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, if is_next { 1.0 } else { self.elevated_alpha }));
                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, brush);
                     if is_next {
                         brush.SetColor(&color(ACCENT_EMERALD, 0.85));
@@ -1143,7 +1183,7 @@ impl IslandRenderer {
         } else {
             0.0
         };
-        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: bar_r, radiusX: 3.0, radiusY: 3.0 }, brush);
         if ratio > 0.01 {
             brush.SetColor(&color(ACCENT_EMERALD, 1.0));
@@ -1168,7 +1208,7 @@ impl IslandRenderer {
             };
             let active = f.preset_minutes == mins;
             let rr = D2D1_ROUNDED_RECT { rect: cr, radiusX: 8.0, radiusY: 8.0 };
-            brush.SetColor(&color(if active { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, 1.0));
+            brush.SetColor(&color(if active { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, if active { 1.0 } else { self.elevated_alpha }));
             ctx.FillRoundedRectangle(&rr, brush);
             brush.SetColor(&color(if active { ACCENT_EMERALD } else { BORDER_HAIRLINE }, 0.9));
             ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
@@ -1226,7 +1266,7 @@ impl IslandRenderer {
                 for (i, d) in w.forecast.iter().enumerate() {
                     let cx = body.left + i as f32 * (cw + gap);
                     let cr = D2D_RECT_F { left: cx, top: fy, right: cx + cw, bottom: body.bottom - 2.0 };
-                    brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+                    brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
                     ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: cr, radiusX: 10.0, radiusY: 10.0 }, brush);
                     let day_lbl = if i == 0 { "Hari ini".to_string() } else { id_weekday_short(d.date.weekday()).to_string() };
                     self.draw_text(ctx, &day_lbl, &self.fmt_tiny_left, D2D_RECT_F { left: cr.left + 10.0, top: cr.top + 8.0, right: cr.right - 10.0, bottom: cr.top + 24.0 }, brush, TEXT_SECONDARY);
@@ -1328,7 +1368,7 @@ impl IslandRenderer {
         brush: &ID2D1SolidColorBrush,
     ) {
         let rr = D2D1_ROUNDED_RECT { rect, radiusX: 12.0, radiusY: 12.0 };
-        brush.SetColor(&color(if active { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, 1.0));
+        brush.SetColor(&color(if active { SURFACE_ACCENT_TINT } else { SURFACE_ELEVATED }, if active { 1.0 } else { self.elevated_alpha }));
         ctx.FillRoundedRectangle(&rr, brush);
         brush.SetColor(&color(if active { ACCENT_EMERALD } else { BORDER_HAIRLINE }, 0.85));
         ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
@@ -1346,7 +1386,7 @@ impl IslandRenderer {
         brush: &ID2D1SolidColorBrush,
     ) {
         let rr = D2D1_ROUNDED_RECT { rect, radiusX: 14.0, radiusY: 14.0 };
-        brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+        brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
         ctx.FillRoundedRectangle(&rr, brush);
         let fill_w = (rect.right - rect.left) * fraction.clamp(0.0, 1.0);
         if fill_w > 6.0 {
@@ -1392,7 +1432,7 @@ impl IslandRenderer {
         let mut y = body.top;
         for item in state.recent_notifications.iter().take(3) {
             let row = D2D_RECT_F { left: body.left, top: y, right: body.right, bottom: y + 46.0 };
-            brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
+            brush.SetColor(&color(SURFACE_ELEVATED, self.elevated_alpha));
             ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 8.0, radiusY: 8.0 }, brush);
             self.draw_text(ctx, &format!("{} ({})", item.title, item.app_name), &self.fmt_body_med, D2D_RECT_F { left: row.left + 10.0, top: row.top + 5.0, right: row.right - 10.0, bottom: row.top + 23.0 }, brush, TEXT_PRIMARY);
             let sub = if state.config.notifications.privacy_hide_body { "Isi pesan disembunyikan".to_string() } else { item.body.clone() };
@@ -1416,7 +1456,7 @@ impl IslandRenderer {
         brush: &ID2D1SolidColorBrush,
     ) {
         let rr = D2D1_ROUNDED_RECT { rect, radiusX: 8.0, radiusY: 8.0 };
-        brush.SetColor(&color(if primary { ACCENT_EMERALD } else { SURFACE_ELEVATED }, 1.0));
+        brush.SetColor(&color(if primary { ACCENT_EMERALD } else { SURFACE_ELEVATED }, if primary { 1.0 } else { self.elevated_alpha }));
         ctx.FillRoundedRectangle(&rr, brush);
         if focused {
             brush.SetColor(&color(ACCENT_EMERALD, 1.0));
@@ -1658,6 +1698,8 @@ unsafe fn draw_flush_notch(
     radius: f32,
     brush: &ID2D1SolidColorBrush,
     border_hex: u32,
+    border_alpha: f32,
+    inset_stroke: bool,
 ) {
     let r = radius.min((rect.right - rect.left) * 0.5).min((rect.bottom - rect.top) * 0.85);
     if let Ok(fill_geo) = factory.CreatePathGeometry() {
@@ -1674,17 +1716,22 @@ unsafe fn draw_flush_notch(
             }
         }
     }
+    let sr_off = if inset_stroke { 0.5 } else { 0.0 };
+    let sl = rect.left + sr_off;
+    let sr = rect.right - sr_off;
+    let sb = rect.bottom - sr_off;
+    let srad = (r - sr_off).max(1.0);
     if let Ok(stroke_geo) = factory.CreatePathGeometry() {
         if let Ok(sink) = stroke_geo.Open() {
-            sink.BeginFigure(D2D_POINT_2F { x: rect.right, y: rect.top }, D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddLine(D2D_POINT_2F { x: rect.right, y: rect.bottom - r });
-            sink.AddArc(&D2D1_ARC_SEGMENT { point: D2D_POINT_2F { x: rect.right - r, y: rect.bottom }, size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL });
-            sink.AddLine(D2D_POINT_2F { x: rect.left + r, y: rect.bottom });
-            sink.AddArc(&D2D1_ARC_SEGMENT { point: D2D_POINT_2F { x: rect.left, y: rect.bottom - r }, size: D2D_SIZE_F { width: r, height: r }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL });
-            sink.AddLine(D2D_POINT_2F { x: rect.left, y: rect.top });
+            sink.BeginFigure(D2D_POINT_2F { x: sr, y: rect.top }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddLine(D2D_POINT_2F { x: sr, y: sb - srad });
+            sink.AddArc(&D2D1_ARC_SEGMENT { point: D2D_POINT_2F { x: sr - srad, y: sb }, size: D2D_SIZE_F { width: srad, height: srad }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL });
+            sink.AddLine(D2D_POINT_2F { x: sl + srad, y: sb });
+            sink.AddArc(&D2D1_ARC_SEGMENT { point: D2D_POINT_2F { x: sl, y: sb - srad }, size: D2D_SIZE_F { width: srad, height: srad }, rotationAngle: 0.0, sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE, arcSize: D2D1_ARC_SIZE_SMALL });
+            sink.AddLine(D2D_POINT_2F { x: sl, y: rect.top });
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             if sink.Close().is_ok() {
-                brush.SetColor(&color(border_hex, 1.0));
+                brush.SetColor(&color(border_hex, border_alpha));
                 ctx.DrawGeometry(&stroke_geo, brush, 1.0, None);
             }
         }
@@ -1761,5 +1808,24 @@ mod tests {
         assert!(contrast_ratio(TEXT_PRIMARY, SKY_BG) >= 4.5);
         assert!(contrast_ratio(TEXT_MUTED, SKY_BG) >= 4.5);
         assert!(contrast_ratio(ACCENT_EMERALD, SKY_BG) >= 4.5);
+    }
+
+    #[test]
+    fn wcag_aa_contrast_verified_for_glass_over_pure_white() {
+        let blend = |fg_hex: u32, bg_hex: u32, alpha: f64| -> u32 {
+            let chan = |shift: u32| -> u32 {
+                let f = ((fg_hex >> shift) & 0xFF) as f64;
+                let b = ((bg_hex >> shift) & 0xFF) as f64;
+                (f * alpha + b * (1.0 - alpha)).round().clamp(0.0, 255.0) as u32
+            };
+            (chan(16) << 16) | (chan(8) << 8) | chan(0)
+        };
+        let worst_bg = blend(SURFACE_GLASS_TINT, 0xFFFFFF, SURFACE_GLASS_ALPHA as f64);
+        assert!(contrast_ratio(TEXT_PRIMARY, worst_bg) >= 4.5);
+        assert!(contrast_ratio(TEXT_SECONDARY, worst_bg) >= 4.5);
+        assert!(contrast_ratio(TEXT_MUTED, worst_bg) >= 4.5);
+        assert!(contrast_ratio(ACCENT_EMERALD, worst_bg) >= 4.5);
+        assert!(contrast_ratio(ACCENT_AMBER, worst_bg) >= 4.5);
+        assert!(contrast_ratio(TEXT_ERROR, worst_bg) >= 4.5);
     }
 }

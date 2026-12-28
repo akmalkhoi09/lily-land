@@ -28,6 +28,7 @@ use windows::Win32::Graphics::Gdi::{
     RGN_AND, RGN_OR,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, UnregisterHotKey,
@@ -41,9 +42,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW,
     IDC_HAND, MSG, SM_CXSCREEN, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA,
     WM_ACTIVATE, WM_APP, WM_CHAR, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WA_INACTIVE, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_TIMER, WA_INACTIVE, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 20;
@@ -85,6 +86,7 @@ pub struct AppController {
     leave_timer_armed: bool,
     outside_safe_ticks: u8,
     window_shown: bool,
+    os_transparency: bool,
     last_clock_min: u32,
 }
 
@@ -94,6 +96,29 @@ thread_local! {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn os_transparency_enabled() -> bool {
+    let subkey = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let value = wide("EnableTransparency");
+    let mut data: u32 = 1;
+    let mut size: u32 = std::mem::size_of::<u32>() as u32;
+    let err = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            PCWSTR(value.as_ptr()),
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut data as *mut _ as *mut _),
+            Some(&mut size),
+        )
+    };
+    if err.is_ok() {
+        data != 0
+    } else {
+        true
+    }
 }
 
 fn os_reduced_motion() -> bool {
@@ -236,6 +261,7 @@ impl AppController {
         let _ = self.state.step_animations(dt, reduced);
 
         if !self.state.visible {
+            self.dcomp.hide_backdrop();
             if self.window_shown || unsafe { IsWindowVisible(self.hwnd).as_bool() } {
                 unsafe {
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -290,6 +316,9 @@ impl AppController {
             self.last_window_y = want_y;
         }
 
+        let glass_active = self.state.config.island.glass_effect
+            && self.dcomp.has_backdrop_blur()
+            && self.os_transparency;
         self.dcomp.begin_draw();
         let out = self.renderer.render(
             &self.dcomp.d2d_ctx,
@@ -299,6 +328,14 @@ impl AppController {
             &self.state,
             now,
             reduced,
+            glass_active,
+        );
+        self.dcomp.update_backdrop(
+            glass_active,
+            out.pill_rect,
+            out.corner_radius,
+            flush_top,
+            out.side_rect,
         );
         self.last_pill_rect = out.pill_rect;
         self.last_pill_radius = out.corner_radius;
@@ -348,6 +385,7 @@ impl AppController {
         let disabled = !cfg.island.enabled;
         self.state.config = cfg;
         self.state.config_warning = warn;
+        self.os_transparency = os_transparency_enabled();
         self.last_window_y = top_offset;
         if disabled {
             self.state.collapse();
@@ -752,6 +790,7 @@ pub fn run_app(
         leave_timer_armed: false,
         outside_safe_ticks: 0,
         window_shown: false,
+        os_transparency: os_transparency_enabled(),
         last_clock_min: 99,
     });
 
@@ -1246,6 +1285,17 @@ unsafe extern "system" fn island_wnd_proc(
                     }
                 });
             }
+            return LRESULT(0);
+        }
+        WM_SETTINGCHANGE => {
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        ctrl.os_transparency = os_transparency_enabled();
+                        ctrl.render_now();
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_DESTROY => {

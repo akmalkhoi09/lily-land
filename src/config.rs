@@ -45,6 +45,7 @@ impl Default for IslandStyle {
 pub struct IslandConfig {
     pub enabled: bool,
     pub style: IslandStyle,
+    pub glass_effect: bool,
     pub show_date_in_standby: bool,
     pub top_offset_px: i32,
     pub hover_delay_ms: u64,
@@ -62,6 +63,7 @@ impl Default for IslandConfig {
         Self {
             enabled: true,
             style: IslandStyle::DynamicPill,
+            glass_effect: true,
             show_date_in_standby: false,
             top_offset_px: 6,
             hover_delay_ms: 200,
@@ -381,6 +383,28 @@ mod tests {
         assert!(loaded.island.show_mic_toggle);
         assert_eq!(loaded.island.focus_minutes, 25);
         let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn glass_effect_defaults_true_and_round_trips_false() {
+        assert!(AppConfig::default().island.glass_effect);
+
+        let partial_path = temp_config_path("glass-partial");
+        fs::create_dir_all(partial_path.parent().unwrap()).unwrap();
+        fs::write(&partial_path, "[island]\nenabled = true\n").unwrap();
+        let (loaded, warn) = AppConfig::load_or_create(&partial_path);
+        assert!(warn.is_none());
+        assert!(loaded.island.glass_effect);
+        let _ = fs::remove_dir_all(partial_path.parent().unwrap());
+
+        let rt_path = temp_config_path("glass-false");
+        let mut cfg = AppConfig::default();
+        cfg.island.glass_effect = false;
+        cfg.save(&rt_path).expect("save should succeed");
+        let (loaded, warn) = AppConfig::load_or_create(&rt_path);
+        assert!(warn.is_none());
+        assert!(!loaded.island.glass_effect);
+        let _ = fs::remove_dir_all(rt_path.parent().unwrap());
     }
 
     #[test]

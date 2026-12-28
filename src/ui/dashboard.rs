@@ -158,6 +158,7 @@ enum DashAction {
     ToggleNotificationsEnabled,
     ToggleAutoStart,
     SetHoverDelay(u64),
+    SetGlassEffect(bool),
     SetCountdown(u32),
     SetFocusMinutes(u32),
     ToggleMediaEnabled,
@@ -737,6 +738,10 @@ impl DashboardState {
                 self.snapshot.config.island.hover_delay_ms = ms;
                 self.persist_config(None);
             }
+            DashAction::SetGlassEffect(on) => {
+                self.snapshot.config.island.glass_effect = on;
+                self.persist_config(None);
+            }
             DashAction::SetCountdown(m) => {
                 self.snapshot.config.prayer.countdown_minutes = m;
                 self.persist_config(None);
@@ -1169,26 +1174,35 @@ impl DashboardState {
         }
         y += group_h + 12.0;
 
-        let bot_h = 150.0;
+        let bot_h = 200.0;
         self.draw_card_box(rt, brush, x, y, w, bot_h);
+        let glass_actions = [
+            ("Kaca", DashAction::SetGlassEffect(true)),
+            ("Solid", DashAction::SetGlassEffect(false)),
+        ];
+        let active_glass = if self.snapshot.config.island.glass_effect { 0 } else { 1 };
+        self.draw_segmented_row(rt, brush, x, y, w, 50.0, "Tampilan Island", "Efek kaca gelap berkabut ala macOS atau hitam solid", &glass_actions, active_glass);
+        brush.SetColor(&color(DASH_BORDER, 1.0));
+        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 50.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 50.0 }, brush, 1.0, None);
+
         let hover_opts = [(100u64, "100ms"), (150, "150ms"), (200, "200ms"), (350, "350ms")];
         let active_hover = hover_opts.iter().position(|(v, _)| *v == self.snapshot.config.island.hover_delay_ms).unwrap_or(2);
         let hover_actions: Vec<(&str, DashAction)> = hover_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetHoverDelay(*v))).collect();
-        self.draw_segmented_row(rt, brush, x, y, w, 50.0, "Jeda Hover Anti-Salah Klik", "Tunda pembukaan otomatis saat kursor lewat cepat", &hover_actions, active_hover);
+        self.draw_segmented_row(rt, brush, x, y + 50.0, w, 50.0, "Jeda Hover Anti-Salah Klik", "Tunda pembukaan otomatis saat kursor lewat cepat", &hover_actions, active_hover);
         brush.SetColor(&color(DASH_BORDER, 1.0));
-        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 50.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 50.0 }, brush, 1.0, None);
+        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 100.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 100.0 }, brush, 1.0, None);
 
         let cd_opts = [(5u32, "5m"), (10, "10m"), (15, "15m"), (30, "30m")];
         let active_cd = cd_opts.iter().position(|(v, _)| *v == self.snapshot.config.prayer.countdown_minutes).unwrap_or(2);
         let cd_actions: Vec<(&str, DashAction)> = cd_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetCountdown(*v))).collect();
-        self.draw_segmented_row(rt, brush, x, y + 50.0, w, 50.0, "Countdown Sholat", "Hitung mundur di samping pill sebelum waktu sholat", &cd_actions, active_cd);
+        self.draw_segmented_row(rt, brush, x, y + 100.0, w, 50.0, "Countdown Sholat", "Hitung mundur di samping pill sebelum waktu sholat", &cd_actions, active_cd);
         brush.SetColor(&color(DASH_BORDER, 1.0));
-        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 100.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 100.0 }, brush, 1.0, None);
+        rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 150.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 150.0 }, brush, 1.0, None);
 
         let fm_opts = [(15u32, "15m"), (25, "25m"), (45, "45m"), (50, "50m")];
         let active_fm = fm_opts.iter().position(|(v, _)| *v == self.snapshot.config.island.focus_minutes).unwrap_or(1);
         let fm_actions: Vec<(&str, DashAction)> = fm_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetFocusMinutes(*v))).collect();
-        self.draw_segmented_row(rt, brush, x, y + 100.0, w, 50.0, "Durasi Fokus", "Timer Pomodoro default di tab Fokus Dynamic Island", &fm_actions, active_fm);
+        self.draw_segmented_row(rt, brush, x, y + 150.0, w, 50.0, "Durasi Fokus", "Timer Pomodoro default di tab Fokus Dynamic Island", &fm_actions, active_fm);
         y += bot_h + 12.0;
 
         self.draw_status_note(rt, brush, x, y, w)
