@@ -113,6 +113,7 @@ pub struct IslandState {
     pub fullscreen: bool,
     pub hover_active: bool,
     pub expanded: bool,
+    pub expanded_at: Instant,
     pub active_tab: ExpandedTab,
     pub focused_control_index: Option<usize>,
 
@@ -143,6 +144,7 @@ impl IslandState {
             fullscreen: false,
             hover_active: false,
             expanded: false,
+            expanded_at: Instant::now(),
             active_tab: ExpandedTab::Music,
             focused_control_index: None,
             media: None,
@@ -304,8 +306,8 @@ impl IslandState {
             }
             return 0;
         }
-        // 3 tab buttons + settings button + tab-specific controls
-        let base = 4;
+        // 3 tab buttons + settings button + close button + tab-specific controls
+        let base = 5;
         match self.active_tab {
             ExpandedTab::Music => base + 3, // Prev, Play/Pause, Next
             ExpandedTab::Prayer => base,
@@ -352,14 +354,15 @@ impl IslandState {
             1 => Some(UiAction::SwitchTab(ExpandedTab::Prayer)),
             2 => Some(UiAction::SwitchTab(ExpandedTab::Notifications)),
             3 => Some(UiAction::OpenSettings),
+            4 => Some(UiAction::Collapse),
             i if self.active_tab == ExpandedTab::Music => match i {
-                4 => Some(UiAction::MediaPrev),
-                5 => Some(UiAction::MediaPlayPause),
-                6 => Some(UiAction::MediaNext),
+                5 => Some(UiAction::MediaPrev),
+                6 => Some(UiAction::MediaPlayPause),
+                7 => Some(UiAction::MediaNext),
                 _ => None,
             },
             i if self.active_tab == ExpandedTab::Notifications => {
-                let item = self.recent_notifications.get(i - 4)?;
+                let item = self.recent_notifications.get(i - 5)?;
                 Some(UiAction::ClickNotification {
                     id: item.id,
                     app_id: item.app_id.clone(),
@@ -378,6 +381,7 @@ impl IslandState {
     pub fn toggle_expand(&mut self) {
         self.expanded = !self.expanded;
         if self.expanded {
+            self.expanded_at = Instant::now();
             self.focused_control_index = Some(0);
             if self.is_media_playing() {
                 self.active_tab = ExpandedTab::Music;

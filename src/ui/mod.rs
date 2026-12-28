@@ -33,9 +33,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, CS_HREDRAW,
     CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN,
     SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
-    WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_MOUSEMOVE,
-    WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WM_APP,
+    WM_ACTIVATE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WA_INACTIVE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 20;
@@ -65,6 +65,7 @@ pub struct AppController {
     anim_timer_running: bool,
     hover_tracking: bool,
     hover_timer_armed: bool,
+    window_shown: bool,
     last_clock_min: u32,
 }
 
@@ -164,15 +165,21 @@ impl AppController {
         let _ = self.state.step_animations(dt, reduced);
 
         if !self.state.visible {
-            unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            if self.window_shown {
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                }
+                self.window_shown = false;
             }
             self.sync_anim_timer();
             return;
         }
 
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+        if !self.window_shown {
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_SHOWNA);
+            }
+            self.window_shown = true;
         }
 
         self.dcomp.begin_draw();
@@ -382,6 +389,9 @@ impl AppController {
                 AppEvent::ToggleIslandExpand => {
                     self.dispatch_action(UiAction::ToggleExpand);
                 }
+                AppEvent::RefreshNotificationAccess => {
+                    self.notif_svc.send(NotificationCommand::RefreshAccess);
+                }
             }
         }
 
@@ -480,6 +490,7 @@ pub fn run_app(
         anim_timer_running: false,
         hover_tracking: false,
         hover_timer_armed: false,
+        window_shown: false,
         last_clock_min: 99,
     });
 
@@ -500,7 +511,7 @@ pub fn run_app(
             HOT_KEY_MODIFIERS(MOD_WIN.0 | MOD_ALT.0),
             b'I' as u32,
         );
-        SetTimer(hwnd, TIMER_TICK, 150, None);
+        SetTimer(hwnd, TIMER_TICK, 100, None);
     }
 
     APP_CTX.with(|cell| {
@@ -780,6 +791,23 @@ unsafe extern "system" fn island_wnd_proc(
                 }
             });
             let _ = RECT::default();
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            if ctrl.state.expanded
+                                && ctrl.state.expanded_at.elapsed()
+                                    > std::time::Duration::from_millis(250)
+                            {
+                                ctrl.dispatch_action(UiAction::Collapse);
+                            }
+                        }
+                    }
+                });
+            }
             return LRESULT(0);
         }
         WM_DESTROY => {

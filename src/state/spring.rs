@@ -13,8 +13,8 @@ impl Spring {
             value: initial,
             velocity: 0.0,
             target: initial,
-            stiffness: 320.0,
-            damping: 28.0,
+            stiffness: 460.0,
+            damping: 34.0,
         }
     }
 

@@ -21,7 +21,8 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory, IDWriteTextFormat, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
     DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT_MEDIUM,
     DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_TEXT_ALIGNMENT_CENTER,
+    DWRITE_PARAGRAPH_ALIGNMENT_NEAR, DWRITE_READING_DIRECTION_LEFT_TO_RIGHT,
+    DWRITE_TEXT_ALIGNMENT_CENTER,
     DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_TEXT_ALIGNMENT_TRAILING, DWRITE_WORD_WRAPPING_NO_WRAP,
     DWRITE_WORD_WRAPPING_WRAP,
 };
@@ -73,6 +74,7 @@ pub struct IslandRenderer {
     fmt_body_med: IDWriteTextFormat,
     fmt_heading: IDWriteTextFormat,
     fmt_meta: IDWriteTextFormat,
+    fmt_meta_wrap: IDWriteTextFormat,
     fmt_meta_center: IDWriteTextFormat,
     fmt_meta_right: IDWriteTextFormat,
     art_key: String,
@@ -142,6 +144,18 @@ impl IslandRenderer {
                 DWRITE_TEXT_ALIGNMENT_LEADING,
                 false,
             )?,
+            fmt_meta_wrap: {
+                let f = make_fmt(
+                    11.0,
+                    DWRITE_FONT_WEIGHT_REGULAR,
+                    DWRITE_TEXT_ALIGNMENT_LEADING,
+                    true,
+                )?;
+                unsafe {
+                    let _ = f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                }
+                f
+            },
             fmt_meta_center: make_fmt(
                 11.5,
                 DWRITE_FONT_WEIGHT_MEDIUM,
@@ -712,7 +726,7 @@ impl IslandRenderer {
         let mut x = pill_rect.left + pad;
 
         for (i, t) in ExpandedTab::ALL.iter().enumerate() {
-            let btn_w = 72.0;
+            let btn_w = 68.0;
             let r = D2D_RECT_F {
                 left: x,
                 top: header_y,
@@ -730,10 +744,16 @@ impl IslandRenderer {
             x += btn_w + 6.0;
         }
 
-        let settings_btn = D2D_RECT_F {
-            left: pill_rect.right - pad - 82.0,
+        let close_btn = D2D_RECT_F {
+            left: pill_rect.right - pad - 28.0,
             top: header_y,
             right: pill_rect.right - pad,
+            bottom: header_y + tab_h,
+        };
+        let settings_btn = D2D_RECT_F {
+            left: close_btn.left - 6.0 - 80.0,
+            top: header_y,
+            right: close_btn.left - 6.0,
             bottom: header_y + tab_h,
         };
         self.draw_button(
@@ -748,6 +768,30 @@ impl IslandRenderer {
             rect: settings_btn,
             action: UiAction::OpenSettings,
             is_interactive: true,
+        });
+        self.draw_button(
+            ctx,
+            close_btn,
+            "X",
+            false,
+            state.focused_control_index == Some(4),
+            brush,
+        );
+        hits.push(HitRegion {
+            rect: close_btn,
+            action: UiAction::Collapse,
+            is_interactive: true,
+        });
+        // Clicking the empty header bar collapses the expanded Island.
+        hits.push(HitRegion {
+            rect: D2D_RECT_F {
+                left: pill_rect.left,
+                top: pill_rect.top,
+                right: pill_rect.right,
+                bottom: header_y + tab_h + 6.0,
+            },
+            action: UiAction::Collapse,
+            is_interactive: false,
         });
 
         let body = D2D_RECT_F {
@@ -877,9 +921,9 @@ impl IslandRenderer {
         } else {
             ">"
         };
-        self.draw_button(ctx, btn_prev, "<<", false, state.focused_control_index == Some(4), brush);
-        self.draw_button(ctx, btn_pp, pp_label, true, state.focused_control_index == Some(5), brush);
-        self.draw_button(ctx, btn_next, ">>", false, state.focused_control_index == Some(6), brush);
+        self.draw_button(ctx, btn_prev, "<<", false, state.focused_control_index == Some(5), brush);
+        self.draw_button(ctx, btn_pp, pp_label, true, state.focused_control_index == Some(6), brush);
+        self.draw_button(ctx, btn_next, ">>", false, state.focused_control_index == Some(7), brush);
         hits.push(HitRegion { rect: btn_prev, action: UiAction::MediaPrev, is_interactive: true });
         hits.push(HitRegion { rect: btn_pp, action: UiAction::MediaPlayPause, is_interactive: true });
         hits.push(HitRegion { rect: btn_next, action: UiAction::MediaNext, is_interactive: true });
@@ -1101,7 +1145,10 @@ impl IslandRenderer {
             );
             let msg = match &state.notification_access {
                 NotificationAccessState::DeniedNeedsSparsePackage => {
-                    "Jalankan packaging/register-sparse-package.ps1 lalu buka ulang Lily-Land agar notifikasi aplikasi bisa tampil di sini."
+                    "Buka Dashboard > Notifikasi lalu klik Daftar Sekarang untuk mengaktifkan identitas paket."
+                }
+                NotificationAccessState::DeniedInWindowsPrivacy => {
+                    "Sparse Package sudah aktif. Izinkan akses notifikasi Lily-Land melalui Dashboard > Notifikasi > Buka Izin Notifikasi."
                 }
                 NotificationAccessState::Unavailable(e) => e.as_str(),
                 NotificationAccessState::Allowed => "",
@@ -1109,8 +1156,8 @@ impl IslandRenderer {
             self.draw_text(
                 ctx,
                 msg,
-                &self.fmt_meta,
-                D2D_RECT_F { top: body.top + 34.0, bottom: body.top + 86.0, ..body },
+                &self.fmt_meta_wrap,
+                D2D_RECT_F { top: body.top + 36.0, bottom: body.bottom, ..body },
                 brush,
                 TEXT_SECONDARY,
             );
@@ -1129,8 +1176,8 @@ impl IslandRenderer {
             self.draw_text(
                 ctx,
                 "Notifikasi dari WhatsApp, Discord, dan aplikasi lain akan muncul otomatis.",
-                &self.fmt_meta,
-                D2D_RECT_F { top: body.top + 34.0, bottom: body.top + 64.0, ..body },
+                &self.fmt_meta_wrap,
+                D2D_RECT_F { top: body.top + 36.0, bottom: body.bottom, ..body },
                 brush,
                 TEXT_SECONDARY,
             );
@@ -1147,7 +1194,7 @@ impl IslandRenderer {
             };
             brush.SetColor(&color(SURFACE_ELEVATED, 1.0));
             ctx.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 8.0, radiusY: 8.0 }, brush);
-            if state.focused_control_index == Some(4 + idx) {
+            if state.focused_control_index == Some(5 + idx) {
                 brush.SetColor(&color(ACCENT_EMERALD, 1.0));
                 ctx.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: row, radiusX: 8.0, radiusY: 8.0 }, brush, 2.0, None);
             }

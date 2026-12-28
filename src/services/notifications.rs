@@ -10,6 +10,7 @@ use std::time::Duration;
 pub enum NotificationAccessState {
     Allowed,
     DeniedNeedsSparsePackage,
+    DeniedInWindowsPrivacy,
     Unavailable(String),
 }
 
@@ -92,7 +93,7 @@ fn run_notification_worker(
             Ok(UserNotificationListenerAccessStatus::Allowed) => {
                 (Some(listener), NotificationAccessState::Allowed)
             }
-            Ok(_) => (None, NotificationAccessState::DeniedNeedsSparsePackage),
+            Ok(_) => (None, NotificationAccessState::DeniedInWindowsPrivacy),
             Err(e) => (
                 None,
                 NotificationAccessState::Unavailable(format!("Izin notifikasi ditolak: {e}")),
@@ -100,7 +101,7 @@ fn run_notification_worker(
         }
     };
 
-    let (listener, access) = request_listener();
+    let (mut listener, mut access) = request_listener();
     let _ = app_tx.send(AppEvent::NotificationAccessChanged(access.clone()));
 
     let mut seen_ids: HashSet<u32> = HashSet::new();
@@ -116,6 +117,16 @@ fn run_notification_worker(
                 }
                 NotificationCommand::FocusApp { app_id, app_name } => {
                     focus_app_window(&app_id, &app_name);
+                }
+                NotificationCommand::RefreshAccess => {
+                    let (new_l, new_a) = request_listener();
+                    listener = new_l;
+                    if new_a != access {
+                        access = new_a;
+                        let _ = app_tx.send(AppEvent::NotificationAccessChanged(access.clone()));
+                    }
+                    seen_ids.clear();
+                    primed = false;
                 }
             }
         }

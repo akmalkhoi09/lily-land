@@ -163,6 +163,8 @@ enum DashAction {
     SaveNotifIgnore,
     RunSparseRegister,
     OpenDeveloperSettings,
+    OpenPrivacyNotifications,
+    RefreshNotificationAccess,
     OpenPackagingFolder,
     OpenConfigFile,
 }
@@ -811,6 +813,13 @@ impl DashboardState {
             DashAction::OpenDeveloperSettings => {
                 open_shell_target(self.hwnd, "ms-settings:developers");
             }
+            DashAction::OpenPrivacyNotifications => {
+                open_shell_target(self.hwnd, "ms-settings:privacy-notifications");
+            }
+            DashAction::RefreshNotificationAccess => {
+                let _ = self.app_tx.send(AppEvent::RefreshNotificationAccess);
+                self.status_note = Some(("Memeriksa ulang izin notifikasi Windows...".to_string(), false));
+            }
             DashAction::OpenPackagingFolder => {
                 open_shell_target(self.hwnd, &find_packaging_dir().to_string_lossy());
             }
@@ -1321,23 +1330,53 @@ impl DashboardState {
         brush.SetColor(&color(if allowed { DASH_BORDER } else { DASH_WARN_TEXT }, 0.6));
         rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + status_h }, radiusX: 12.0, radiusY: 12.0 }, brush, 1.0, None);
 
-        if allowed {
-            self.draw_text(rt, "Izin Notifikasi Windows Aktif", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_ACCENT_EMERALD);
-            self.draw_text(rt, "UserNotificationListener terhubung dan siap menangkap notifikasi aplikasi.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 16.0, bottom: y + 54.0 }, brush, DASH_INK_SECONDARY);
-        } else {
-            self.draw_text(rt, "Sparse Package Belum Terdaftar", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_WARN_TEXT);
-            self.draw_text(
-                rt,
-                "Aktifkan Developer Mode di Windows Settings, lalu klik Daftar Sekarang untuk menjalankan registrasi otomatis (Daftar-Notifikasi.cmd).",
-                &self.fmt_row_sub_wrap,
-                D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 16.0, bottom: y + 72.0 },
-                brush,
-                DASH_WARN_TEXT,
-            );
-            let btn_y = y + 74.0;
-            self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 16.0, top: btn_y, right: x + 156.0, bottom: btn_y + 28.0 }, "Daftar Sekarang", true, DashAction::RunSparseRegister);
-            self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 166.0, top: btn_y, right: x + 296.0, bottom: btn_y + 28.0 }, "Developer Mode", false, DashAction::OpenDeveloperSettings);
-            self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 306.0, top: btn_y, right: x + 420.0, bottom: btn_y + 28.0 }, "Folder Paket", false, DashAction::OpenPackagingFolder);
+        match &self.snapshot.notification_access {
+            NotificationAccessState::Allowed => {
+                self.draw_text(rt, "Izin Notifikasi Windows Aktif", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_ACCENT_EMERALD);
+                self.draw_text(rt, "UserNotificationListener terhubung dan siap menangkap notifikasi aplikasi.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 16.0, bottom: y + 54.0 }, brush, DASH_INK_SECONDARY);
+            }
+            NotificationAccessState::DeniedNeedsSparsePackage => {
+                self.draw_text(rt, "Sparse Package Belum Terdaftar", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_WARN_TEXT);
+                self.draw_text(
+                    rt,
+                    "Aktifkan Developer Mode di Windows Settings, lalu klik Daftar Sekarang untuk menjalankan registrasi otomatis (Daftar-Notifikasi.cmd).",
+                    &self.fmt_row_sub_wrap,
+                    D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 16.0, bottom: y + 72.0 },
+                    brush,
+                    DASH_WARN_TEXT,
+                );
+                let btn_y = y + 74.0;
+                self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 16.0, top: btn_y, right: x + 156.0, bottom: btn_y + 28.0 }, "Daftar Sekarang", true, DashAction::RunSparseRegister);
+                self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 166.0, top: btn_y, right: x + 296.0, bottom: btn_y + 28.0 }, "Developer Mode", false, DashAction::OpenDeveloperSettings);
+                self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 306.0, top: btn_y, right: x + 420.0, bottom: btn_y + 28.0 }, "Folder Paket", false, DashAction::OpenPackagingFolder);
+            }
+            NotificationAccessState::DeniedInWindowsPrivacy => {
+                self.draw_text(rt, "Izin Notifikasi Belum Diizinkan di Windows", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_WARN_TEXT);
+                self.draw_text(
+                    rt,
+                    "Sparse Package sudah aktif, tetapi akses notifikasi Windows belum diizinkan untuk Lily-Land.",
+                    &self.fmt_row_sub_wrap,
+                    D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 16.0, bottom: y + 72.0 },
+                    brush,
+                    DASH_WARN_TEXT,
+                );
+                let btn_y = y + 74.0;
+                self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 16.0, top: btn_y, right: x + 186.0, bottom: btn_y + 28.0 }, "Buka Izin Notifikasi", true, DashAction::OpenPrivacyNotifications);
+                self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 196.0, top: btn_y, right: x + 324.0, bottom: btn_y + 28.0 }, "Cek Ulang Izin", false, DashAction::RefreshNotificationAccess);
+            }
+            NotificationAccessState::Unavailable(err) => {
+                self.draw_text(rt, "Listener Notifikasi Tidak Tersedia", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_WARN_TEXT);
+                self.draw_text(
+                    rt,
+                    err,
+                    &self.fmt_row_sub_wrap,
+                    D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 16.0, bottom: y + 72.0 },
+                    brush,
+                    DASH_WARN_TEXT,
+                );
+                let btn_y = y + 74.0;
+                self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + 16.0, top: btn_y, right: x + 144.0, bottom: btn_y + 28.0 }, "Cek Ulang Izin", true, DashAction::RefreshNotificationAccess);
+            }
         }
         y += status_h + 14.0;
 

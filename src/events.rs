@@ -88,6 +88,7 @@ pub enum AppEvent {
     NotificationReceived(NotificationItem),
     FullscreenChanged(bool),
     ToggleIslandExpand,
+    RefreshNotificationAccess,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +102,7 @@ pub enum MediaCommand {
 pub enum NotificationCommand {
     Dismiss(u32),
     FocusApp { app_id: String, app_name: String },
+    RefreshAccess,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
