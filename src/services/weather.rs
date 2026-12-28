@@ -170,6 +170,63 @@ fn write_cache(cache_root: &Path, lat: f64, lon: f64, snap: &WeatherSnapshot, un
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct GeocodeResponse {
+    results: Option<Vec<GeocodeResult>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeocodeResult {
+    latitude: f64,
+    longitude: f64,
+}
+
+pub fn clean_city_query(city_name: &str) -> String {
+    let trimmed = city_name.trim();
+    let upper = trimmed.to_ascii_uppercase();
+    for prefix in ["KOTA ADM. ", "KOTA ", "KAB. ", "KABUPATEN ", "KAB "] {
+        if upper.starts_with(prefix) {
+            return trimmed[prefix.len()..].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn parse_geocode_json(raw: &str) -> Option<(f64, f64)> {
+    let parsed: GeocodeResponse = serde_json::from_str(raw).ok()?;
+    let first = parsed.results?.into_iter().next()?;
+    Some((first.latitude, first.longitude))
+}
+
+fn percent_encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => out.push(b as char),
+            b' ' => out.push_str("%20"),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn geocode_id_city(city_name: &str) -> Option<(f64, f64)> {
+    let cleaned = clean_city_query(city_name);
+    if cleaned.len() < 2 {
+        return None;
+    }
+    let url = format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=1&countryCode=ID",
+        percent_encode_query(&cleaned)
+    );
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(5))
+        .user_agent("Lily-Land/0.1 (Windows Desktop Shell)")
+        .build();
+    let body = agent.get(&url).call().ok()?.into_string().ok()?;
+    parse_geocode_json(&body)
+}
+
 fn fetch_open_meteo(lat: f64, lon: f64) -> Result<WeatherSnapshot, String> {
     let url = format!(
         "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}&current=temperature_2m,relative_humidity_2m,apparent_temperature,is_day,weather_code,wind_speed_10m&daily=weather_code,temperature_2m_max,temperature_2m_min&timezone=auto&forecast_days=3"
@@ -334,5 +391,16 @@ mod tests {
         assert_eq!(read_cache(&dir, -6.2088, 106.8456, 10_500), Some(snap));
         assert!(read_cache(&dir, -6.2088, 106.8456, 10_000 + CACHE_TTL_SECS + 1).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_city_query_strips_admin_prefixes() {
+        assert_eq!(clean_city_query("KOTA BANDUNG"), "BANDUNG");
+        assert_eq!(clean_city_query("KAB. BOGOR"), "BOGOR");
+        assert_eq!(clean_city_query("Kota Adm. Jakarta Selatan"), "Jakarta Selatan");
+        assert_eq!(clean_city_query("Surabaya"), "Surabaya");
+        let geo = r#"{"results":[{"latitude":-6.9175,"longitude":107.6191}]}"#;
+        assert_eq!(parse_geocode_json(geo), Some((-6.9175, 107.6191)));
+        assert_eq!(parse_geocode_json(r#"{"results":[]}"#), None);
     }
 }

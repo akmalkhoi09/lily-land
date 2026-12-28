@@ -2,6 +2,7 @@ use chrono::{Datelike, Duration, NaiveDate, Weekday};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalendarCell {
+    pub date: NaiveDate,
     pub day: u32,
     pub in_month: bool,
     pub is_today: bool,
@@ -44,10 +45,15 @@ const ID_HOLIDAYS: &[(i32, u32, u32, &str)] = &[
     (2027, 12, 25, "Hari Raya Natal"),
 ];
 
-pub fn is_id_holiday(date: NaiveDate) -> bool {
+pub fn holiday_name(date: NaiveDate) -> Option<&'static str> {
     ID_HOLIDAYS
         .iter()
-        .any(|(y, m, d, _)| *y == date.year() && *m == date.month() && *d == date.day())
+        .find(|(y, m, d, _)| *y == date.year() && *m == date.month() && *d == date.day())
+        .map(|(_, _, _, name)| *name)
+}
+
+pub fn is_id_holiday(date: NaiveDate) -> bool {
+    holiday_name(date).is_some()
 }
 
 pub fn upcoming_id_holiday(today: NaiveDate) -> Option<(&'static str, NaiveDate, i64)> {
@@ -73,6 +79,7 @@ pub fn build_month_grid(year: i32, month: u32, today: NaiveDate) -> Vec<Calendar
     for i in 0..42i64 {
         let d = start + Duration::days(i);
         cells.push(CalendarCell {
+            date: d,
             day: d.day(),
             in_month: d.month() == month && d.year() == year,
             is_today: d == today,
@@ -176,7 +183,25 @@ mod tests {
         assert_eq!(grid[1].day, 1);
         let today_cell = grid.iter().find(|c| c.is_today).expect("today must exist");
         assert_eq!(today_cell.day, 29);
+        assert_eq!(today_cell.date, today);
+        assert_eq!(grid[0].date, NaiveDate::from_ymd_opt(2026, 11, 30).unwrap());
         assert!(grid.iter().any(|c| c.in_month && c.day == 25 && c.is_holiday));
+    }
+
+    #[test]
+    fn holiday_name_matches_national_holidays() {
+        assert_eq!(
+            holiday_name(NaiveDate::from_ymd_opt(2026, 12, 25).unwrap()),
+            Some("Hari Raya Natal")
+        );
+        assert_eq!(
+            holiday_name(NaiveDate::from_ymd_opt(2027, 1, 1).unwrap()),
+            Some("Tahun Baru Masehi")
+        );
+        assert_eq!(
+            holiday_name(NaiveDate::from_ymd_opt(2026, 12, 29).unwrap()),
+            None
+        );
     }
 
     #[test]

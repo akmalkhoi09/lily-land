@@ -81,6 +81,7 @@ pub struct AppController {
     hover_tracking: bool,
     hover_timer_armed: bool,
     leave_timer_armed: bool,
+    outside_safe_ticks: u8,
     window_shown: bool,
     last_clock_min: u32,
 }
@@ -196,7 +197,10 @@ impl AppController {
                 self.state.current_mode,
                 IslandMode::CompactMusic | IslandMode::SplitMusicPrayer | IslandMode::Expanded(ExpandedTab::Music)
             );
-        springs_moving || eq_active
+        let sky_active = self.state.visible
+            && !self.reduced_motion()
+            && matches!(self.state.current_mode, IslandMode::Expanded(ExpandedTab::Prayer));
+        springs_moving || eq_active || sky_active
     }
 
     fn sync_anim_timer(&mut self) {
@@ -375,6 +379,7 @@ impl AppController {
                     }
                     self.leave_timer_armed = false;
                 }
+                self.outside_safe_ticks = 0;
                 self.state.collapse();
             }
             UiAction::SwitchTab(tab) => {
@@ -392,6 +397,8 @@ impl AppController {
             UiAction::MediaNext => self.smtc_svc.send(MediaCommand::Next),
             UiAction::CalendarPrevMonth => self.state.step_calendar_month(-1),
             UiAction::CalendarNextMonth => self.state.step_calendar_month(1),
+            UiAction::CalendarSelectDate(d) => self.state.select_calendar_date(d),
+            UiAction::CalendarResetToday => self.state.reset_calendar_today(Local::now().date_naive()),
             UiAction::RefreshWeather => self.weather_svc.refresh_now(),
             UiAction::ControlToggleDarkMode => self.controls_svc.send(ControlCommand::ToggleDarkMode),
             UiAction::ControlToggleMute => self.controls_svc.send(ControlCommand::ToggleMute),
@@ -432,6 +439,7 @@ impl AppController {
             config: self.state.config.clone(),
             media: self.state.media.clone(),
             prayer: self.state.prayer.clone(),
+            weather: self.state.weather.clone(),
             notification_access: self.state.notification_access.clone(),
             island_expanded: self.state.expanded,
         }
@@ -542,6 +550,9 @@ impl AppController {
                 AppEvent::RefreshNotificationAccess => {
                     self.notif_svc.send(NotificationCommand::RefreshAccess);
                 }
+                AppEvent::RefreshWeather => {
+                    self.weather_svc.refresh_now();
+                }
             }
         }
 
@@ -650,6 +661,7 @@ pub fn run_app(
         hover_tracking: false,
         hover_timer_armed: false,
         leave_timer_armed: false,
+        outside_safe_ticks: 0,
         window_shown: false,
         last_clock_min: 99,
     });
@@ -779,6 +791,7 @@ unsafe extern "system" fn island_wnd_proc(
                             let _ = KillTimer(hwnd, TIMER_LEAVE_COLLAPSE);
                             ctrl.leave_timer_armed = false;
                         }
+                        ctrl.outside_safe_ticks = 0;
                         if !ctrl.hover_tracking {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -793,6 +806,7 @@ unsafe extern "system" fn island_wnd_proc(
                             && !ctrl.state.expanded
                             && !ctrl.state.hover_active
                             && ctrl.state.config.island.hover_delay_ms > 0
+                            && ctrl.state.collapsed_at.elapsed() > std::time::Duration::from_millis(450)
                         {
                             ctrl.hover_timer_armed = true;
                             let base_delay = ctrl.state.config.island.hover_delay_ms.max(50);
@@ -820,7 +834,8 @@ unsafe extern "system" fn island_wnd_proc(
                         if ctrl.state.expanded && ctrl.dragging_slider.is_none() {
                             if !ctrl.leave_timer_armed {
                                 ctrl.leave_timer_armed = true;
-                                SetTimer(hwnd, TIMER_LEAVE_COLLAPSE, 280, None);
+                                ctrl.outside_safe_ticks = 0;
+                                SetTimer(hwnd, TIMER_LEAVE_COLLAPSE, 100, None);
                             }
                         } else if ctrl.state.hover_active {
                             ctrl.state.hover_active = false;
@@ -999,19 +1014,42 @@ unsafe extern "system" fn island_wnd_proc(
                             let _ = KillTimer(hwnd, TIMER_HOVER);
                             ctrl.hover_timer_armed = false;
                             if ctrl.hover_tracking && !ctrl.state.expanded {
-                                ctrl.state.hover_active = true;
-                                let now_dt = Local::now().naive_local();
-                                ctrl.state.sync_targets(now_dt, Instant::now());
-                                ctrl.render_now();
+                                if ctrl.state.config.island.hover_to_expand {
+                                    ctrl.state.open_expanded_from_hover();
+                                    let now_dt = Local::now().naive_local();
+                                    ctrl.state.sync_targets(now_dt, Instant::now());
+                                    ctrl.render_now();
+                                    ctrl.push_dashboard_snapshot();
+                                } else {
+                                    ctrl.state.hover_active = true;
+                                    let now_dt = Local::now().naive_local();
+                                    ctrl.state.sync_targets(now_dt, Instant::now());
+                                    ctrl.render_now();
+                                }
                             }
                         } else if id == TIMER_LEAVE_COLLAPSE {
-                            let _ = KillTimer(hwnd, TIMER_LEAVE_COLLAPSE);
-                            ctrl.leave_timer_armed = false;
-                            if ctrl.state.expanded && ctrl.dragging_slider.is_none() {
-                                let mut pt = POINT::default();
-                                let _ = GetCursorPos(&mut pt);
-                                let _ = ScreenToClient(hwnd, &mut pt);
-                                if !point_in_rect(pt.x as f32, pt.y as f32, ctrl.last_pill_rect) {
+                            if !ctrl.state.expanded || ctrl.dragging_slider.is_some() {
+                                let _ = KillTimer(hwnd, TIMER_LEAVE_COLLAPSE);
+                                ctrl.leave_timer_armed = false;
+                                ctrl.outside_safe_ticks = 0;
+                                return;
+                            }
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                            // Generous leave buffer so moving slightly below the nav bar stays open.
+                            let safe = D2D_RECT_F {
+                                left: ctrl.last_pill_rect.left - 48.0,
+                                top: 0.0,
+                                right: ctrl.last_pill_rect.right + 48.0,
+                                bottom: ctrl.last_pill_rect.bottom + 72.0,
+                            };
+                            if point_in_rect(pt.x as f32, pt.y as f32, safe) {
+                                ctrl.outside_safe_ticks = 0;
+                            } else {
+                                ctrl.outside_safe_ticks = ctrl.outside_safe_ticks.saturating_add(1);
+                                if ctrl.outside_safe_ticks >= 2 {
+                                    ctrl.outside_safe_ticks = 0;
                                     ctrl.dispatch_action(UiAction::Collapse);
                                 }
                             }

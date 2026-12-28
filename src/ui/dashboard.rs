@@ -3,6 +3,7 @@ use crate::events::{AppEvent, MediaSnapshot, PlaybackStatus};
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::myquran::{self, CityOption};
 use crate::services::prayer::next_prayer_status;
+use crate::services::weather::{self, WeatherState};
 use crate::state::PrayerLoadState;
 use chrono::Local;
 use std::cell::RefCell;
@@ -68,6 +69,7 @@ pub const DASH_HOVER_TINT: u32 = 0xE8E6DF;
 
 const SIDEBAR_W: f32 = 224.0;
 const WM_DASH_CITY_RESULTS: u32 = WM_APP + 61;
+const WM_DASH_CITY_GEOCODE: u32 = WM_APP + 62;
 const MAX_INPUT_CHARS: usize = 120;
 const CF_UNICODETEXT: u32 = 13;
 
@@ -113,7 +115,7 @@ impl DashPage {
         match self {
             DashPage::DynamicIsland => "Dynamic Island",
             DashPage::MusicLyrics => "Musik & Lirik",
-            DashPage::Prayer => "Jadwal Sholat",
+            DashPage::Prayer => "Sholat & Cuaca",
             DashPage::Notifications => "Notifikasi",
             DashPage::Guide => "Panduan",
         }
@@ -132,6 +134,7 @@ pub struct DashboardSnapshot {
     pub config: AppConfig,
     pub media: Option<MediaSnapshot>,
     pub prayer: PrayerLoadState,
+    pub weather: WeatherState,
     pub notification_access: NotificationAccessState,
     pub island_expanded: bool,
 }
@@ -148,6 +151,7 @@ enum DashAction {
     ToggleHideFullscreen,
     TogglePrayerFullscreen,
     ToggleAutoSlim,
+    ToggleHoverToExpand,
     ToggleNotificationsEnabled,
     ToggleAutoStart,
     SetHoverDelay(u64),
@@ -158,6 +162,7 @@ enum DashAction {
     SearchCity,
     SelectCity(usize),
     SelectQuickCity(usize),
+    RefreshWeather,
     TogglePrayerChime,
     TogglePrivacyHideBody,
     SetNotifDuration(u64),
@@ -379,7 +384,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
     let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
     let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
     let w = 940;
-    let h = 734;
+    let h = 790;
     let x = ((sw - w) / 2).max(20);
     let y = ((sh - h) / 2).max(20);
     let title = wide("Lily-Land");
@@ -698,6 +703,11 @@ impl DashboardState {
                     !self.snapshot.config.island.auto_slim_on_maximized;
                 self.persist_config(None);
             }
+            DashAction::ToggleHoverToExpand => {
+                self.snapshot.config.island.hover_to_expand =
+                    !self.snapshot.config.island.hover_to_expand;
+                self.persist_config(None);
+            }
             DashAction::ToggleNotificationsEnabled => {
                 self.snapshot.config.notifications.enabled =
                     !self.snapshot.config.notifications.enabled;
@@ -761,13 +771,30 @@ impl DashboardState {
             DashAction::SelectCity(idx) => {
                 if let CitySearchState::Results(list) = &self.city_search {
                     if let Some(city) = list.get(idx).cloned() {
+                        let city_id = city.id.clone();
+                        let city_name = city.lokasi.clone();
                         self.snapshot.config.prayer.city_id = city.id;
-                        self.snapshot.config.prayer.city_name = city.lokasi.clone();
+                        self.snapshot.config.prayer.city_name = city_name.clone();
                         self.snapshot.prayer = PrayerLoadState::Loading;
+                        self.snapshot.weather = WeatherState::Loading;
                         self.city_search = CitySearchState::Idle;
                         self.city_query.clear();
                         self.active_input = None;
-                        self.persist_config(Some(&format!("Kota diubah ke {}. Memuat jadwal...", city.lokasi)));
+                        self.persist_config(Some(&format!("Kota diubah ke {}. Memuat jadwal & cuaca...", city_name)));
+                        let hwnd_raw = self.hwnd.0 as isize;
+                        thread::spawn(move || {
+                            if let Some((lat, lon)) = weather::geocode_id_city(&city_name) {
+                                let ptr = Box::into_raw(Box::new((city_id, lat, lon))) as isize;
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        HWND(hwnd_raw as *mut _),
+                                        WM_DASH_CITY_GEOCODE,
+                                        WPARAM(0),
+                                        LPARAM(ptr),
+                                    );
+                                }
+                            }
+                        });
                     }
                 }
             }
@@ -779,8 +806,13 @@ impl DashboardState {
                     self.snapshot.config.prayer.longitude = q.lon;
                     self.snapshot.config.prayer.timezone_offset_hours = q.tz;
                     self.snapshot.prayer = PrayerLoadState::Loading;
-                    self.persist_config(Some(&format!("Kota diubah ke {}. Memuat jadwal...", q.full_name)));
+                    self.snapshot.weather = WeatherState::Loading;
+                    self.persist_config(Some(&format!("Kota diubah ke {}. Memuat jadwal & cuaca...", q.full_name)));
                 }
+            }
+            DashAction::RefreshWeather => {
+                self.snapshot.weather = WeatherState::Loading;
+                let _ = self.app_tx.send(AppEvent::RefreshWeather);
             }
             DashAction::TogglePrayerChime => {
                 self.snapshot.config.prayer.chime_enabled =
@@ -1106,10 +1138,11 @@ impl DashboardState {
             ("Sembunyi saat Fullscreen", "Otomatis hilang saat game atau video layar penuh", cfg.island.hide_in_fullscreen, DashAction::ToggleHideFullscreen),
             ("Pengingat Sholat saat Fullscreen", "Tetap tampil singkat ketika masuk waktu sholat", cfg.island.prayer_override_fullscreen, DashAction::TogglePrayerFullscreen),
             ("Mengecil Otomatis", "Jadi kapsul jam kecil saat browser atau jendela maximized aktif", cfg.island.auto_slim_on_maximized, DashAction::ToggleAutoSlim),
+            ("Buka Otomatis saat Hover", "Arahkan kursor ke Island untuk langsung membuka Kalender atau Musik", cfg.island.hover_to_expand, DashAction::ToggleHoverToExpand),
             ("Notifikasi Windows di Island", "Tangkap banner dari WhatsApp, Discord, dan aplikasi lain", cfg.notifications.enabled, DashAction::ToggleNotificationsEnabled),
             ("Jalankan saat Windows Nyala", "Aktif otomatis di tray saat masuk Windows", cfg.general.auto_start, DashAction::ToggleAutoStart),
         ];
-        let row_h = 45.0;
+        let row_h = 46.0;
         let group_h = row_h * rows.len() as f32;
         self.draw_card_box(rt, brush, x, y, w, group_h);
         for (i, (title, sub, on, action)) in rows.into_iter().enumerate() {
@@ -1124,10 +1157,10 @@ impl DashboardState {
 
         let bot_h = 100.0;
         self.draw_card_box(rt, brush, x, y, w, bot_h);
-        let hover_opts = [(150u64, "150ms"), (200, "200ms"), (350, "350ms"), (0, "Off")];
-        let active_hover = hover_opts.iter().position(|(v, _)| *v == self.snapshot.config.island.hover_delay_ms).unwrap_or(1);
+        let hover_opts = [(100u64, "100ms"), (150, "150ms"), (200, "200ms"), (350, "350ms")];
+        let active_hover = hover_opts.iter().position(|(v, _)| *v == self.snapshot.config.island.hover_delay_ms).unwrap_or(2);
         let hover_actions: Vec<(&str, DashAction)> = hover_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetHoverDelay(*v))).collect();
-        self.draw_segmented_row(rt, brush, x, y, w, 50.0, "Jeda Hover Anti-Salah Klik", "Tunda preview agar tidak menutupi tab browser", &hover_actions, active_hover);
+        self.draw_segmented_row(rt, brush, x, y, w, 50.0, "Jeda Hover Anti-Salah Klik", "Tunda pembukaan otomatis saat kursor lewat cepat", &hover_actions, active_hover);
         brush.SetColor(&color(DASH_BORDER, 1.0));
         rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: y + 50.0 }, D2D_POINT_2F { x: x + w - 16.0, y: y + 50.0 }, brush, 1.0, None);
 
@@ -1196,11 +1229,11 @@ impl DashboardState {
     }
 
     unsafe fn draw_page_prayer(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
-        self.draw_heading(rt, brush, "Jadwal Sholat", x, y, w);
+        self.draw_heading(rt, brush, "Sholat & Cuaca", x, y, w);
         y += 42.0;
 
         let now_dt = Local::now().naive_local();
-        let table_h = 200.0;
+        let table_h = 192.0;
         self.draw_card_box(rt, brush, x, y, w, table_h);
         self.draw_text(
             rt,
@@ -1228,18 +1261,44 @@ impl DashboardState {
                     if is_next {
                         brush.SetColor(&color(DASH_SIDEBAR, 1.0));
                         rt.FillRoundedRectangle(
-                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 12.0, top: ry, right: x + w - 12.0, bottom: ry + 28.0 }, radiusX: 7.0, radiusY: 7.0 },
+                            &D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x + 12.0, top: ry, right: x + w - 12.0, bottom: ry + 26.0 }, radiusX: 7.0, radiusY: 7.0 },
                             brush,
                         );
                     }
                     let label = if is_next { format!("{}  (berikutnya)", name.label()) } else { name.label().to_string() };
-                    self.draw_text(rt, &label, if is_next { &self.fmt_nav_active } else { &self.fmt_row_sub }, D2D_RECT_F { left: x + 20.0, top: ry, right: x + w - 90.0, bottom: ry + 28.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK });
-                    self.draw_tabular_text(rt, &time.format("%H:%M").to_string(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 90.0, top: ry, right: x + w - 20.0, bottom: ry + 28.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK_SECONDARY });
-                    ry += 30.0;
+                    self.draw_text(rt, &label, if is_next { &self.fmt_nav_active } else { &self.fmt_row_sub }, D2D_RECT_F { left: x + 20.0, top: ry, right: x + w - 90.0, bottom: ry + 26.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK });
+                    self.draw_tabular_text(rt, &time.format("%H:%M").to_string(), &self.fmt_meta_right, D2D_RECT_F { left: x + w - 90.0, top: ry, right: x + w - 20.0, bottom: ry + 26.0 }, brush, if is_next { DASH_ACCENT_EMERALD } else { DASH_INK_SECONDARY });
+                    ry += 28.0;
                 }
             }
         }
         y += table_h + 12.0;
+
+        // Current weather summary card.
+        let wx_h = 68.0;
+        self.draw_card_box(rt, brush, x, y, w, wx_h);
+        match &self.snapshot.weather {
+            WeatherState::Loading => {
+                self.draw_text(rt, "Cuaca Saat Ini", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 170.0, bottom: y + 34.0 }, brush, DASH_INK);
+                self.draw_text(rt, "Mengambil data cuaca dari Open-Meteo...", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 170.0, bottom: y + 54.0 }, brush, DASH_INK_SECONDARY);
+            }
+            WeatherState::Error(err) => {
+                self.draw_text(rt, "Cuaca Saat Ini", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 170.0, bottom: y + 34.0 }, brush, DASH_INK);
+                self.draw_text(rt, err, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 170.0, bottom: y + 54.0 }, brush, DASH_ERROR_TEXT);
+            }
+            WeatherState::Ready(wx) => {
+                let title = format!("Cuaca Saat Ini: {:.0}°  ·  {}", wx.temp_c, wx.condition_label);
+                let sub = format!(
+                    "Terasa {:.0}°  ·  Lembap {}%  ·  Angin {:.0} km/j  ·  {}",
+                    wx.feels_like_c, wx.humidity_pct, wx.wind_kmh, self.snapshot.config.prayer.city_name
+                );
+                self.draw_tabular_text(rt, &title, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 170.0, bottom: y + 34.0 }, brush, DASH_INK);
+                self.draw_tabular_text(rt, &sub, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 34.0, right: x + w - 170.0, bottom: y + 54.0 }, brush, DASH_INK_SECONDARY);
+            }
+        }
+        let ref_btn = D2D_RECT_F { left: x + w - 156.0, top: y + 19.0, right: x + w - 16.0, bottom: y + 49.0 };
+        self.draw_button_pill(rt, brush, ref_btn, "Muat Ulang Cuaca", false, DashAction::RefreshWeather);
+        y += wx_h + 12.0;
 
         // City search card + 1-click quick-pick grid when idle.
         let extra_h = match &self.city_search {
@@ -1423,12 +1482,13 @@ impl DashboardState {
         y += 42.0;
 
         let items = [
-            ("Pintasan Keyboard", "Tekan Win+Alt+I untuk memperluas atau menutup Dynamic Island. Saat terbuka, gunakan Tab untuk berpindah tombol, Enter atau Space untuk memilih, dan Esc untuk menutup."),
-            ("Anti-Salah Klik Tab Browser", "Area di luar bentuk pill selalu tembus klik langsung ke tab browser di bawahnya. Hover singkat menampilkan preview setelah jeda yang kamu pilih (atau nonaktifkan dengan Off)."),
+            ("Buka Otomatis & Pintasan", "Arahkan kursor ke Island untuk langsung membuka Kalender (atau Musik saat lagu diputar). Tekan Win+Alt+I untuk toggle manual, Tab untuk berpindah tombol, Enter atau Space untuk memilih, dan Esc untuk menutup."),
+            ("Navigasi Ikon & Tab Musik Dinamis", "Gunakan bar ikon di bawah Island untuk berpindah Kalender, Sholat, Cuaca, Notifikasi, dan Kontrol. Tab Musik muncul otomatis di paling kiri hanya saat ada media yang sedang diputar."),
+            ("Anti-Salah Klik & Area Aman Bawah", "Area di luar bentuk pill selalu tembus klik langsung ke aplikasi di bawahnya. Saat Island terbuka, ada jarak aman ekstra di sekitar tepi bawah agar tidak langsung tertutup ketika kursor turun sedikit."),
             ("Meredam Banner Ganda Windows", "Setelah Sparse Package aktif, buka Windows Settings > System > Notifications, lalu matikan Show notification banners hanya untuk aplikasi yang ingin tampil di Lily-Land."),
         ];
         for (title, body) in items {
-            let ch = 88.0;
+            let ch = 84.0;
             self.draw_card_box(rt, brush, x, y, w, ch);
             self.draw_text(rt, title, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK);
             self.draw_text(rt, body, &self.fmt_row_sub_wrap, D2D_RECT_F { left: x + 16.0, top: y + 36.0, right: x + w - 16.0, bottom: y + ch - 10.0 }, brush, DASH_INK_SECONDARY);
@@ -1490,8 +1550,9 @@ impl DashboardState {
 
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_toggle_row(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, y: f32, w: f32, h: f32, title: &str, sub: &str, on: bool, action: DashAction) {
-        self.draw_text(rt, title, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 8.0, right: x + w - 72.0, bottom: y + 29.0 }, brush, DASH_INK);
-        self.draw_text(rt, sub, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 27.0, right: x + w - 72.0, bottom: y + h - 8.0 }, brush, DASH_INK_SECONDARY);
+        let mid = y + h * 0.5;
+        self.draw_text(rt, title, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 5.0, right: x + w - 72.0, bottom: mid + 2.0 }, brush, DASH_INK);
+        self.draw_text(rt, sub, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: mid - 1.0, right: x + w - 72.0, bottom: y + h - 5.0 }, brush, DASH_INK_SECONDARY);
 
         let tw = 40.0;
         let th = 22.0;
@@ -1857,6 +1918,25 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 Err(err) => CitySearchState::Error(err),
                             };
                             s.paint();
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_DASH_CITY_GEOCODE => {
+            let ptr = lparam.0 as *mut (String, f64, f64);
+            if !ptr.is_null() {
+                let (city_id, lat, lon) = *Box::from_raw(ptr);
+                DASH_STATE.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(s) = b.as_mut() {
+                            if s.snapshot.config.prayer.city_id == city_id {
+                                s.snapshot.config.prayer.latitude = lat;
+                                s.snapshot.config.prayer.longitude = lon;
+                                s.persist_config(None);
+                                s.paint();
+                            }
                         }
                     }
                 });

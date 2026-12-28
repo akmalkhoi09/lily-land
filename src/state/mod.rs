@@ -8,7 +8,7 @@ use crate::services::lyrics::LyricsState;
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::{next_prayer_status, DailyPrayerSchedule, PrayerName, PrayerSource, PrayerStatus};
 use crate::services::weather::WeatherState;
-use chrono::{Datelike, Local, NaiveDateTime, NaiveTime};
+use chrono::{Datelike, Local, NaiveDate, NaiveDateTime, NaiveTime};
 use spring::Spring;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -134,6 +134,7 @@ pub struct IslandState {
     pub hover_active: bool,
     pub expanded: bool,
     pub expanded_at: Instant,
+    pub collapsed_at: Instant,
     pub active_tab: ExpandedTab,
     pub focused_control_index: Option<usize>,
 
@@ -148,6 +149,7 @@ pub struct IslandState {
     pub controls: ControlsSnapshot,
     pub calendar_year: i32,
     pub calendar_month: u32,
+    pub selected_date: NaiveDate,
 
     pub notification_access: NotificationAccessState,
     pub recent_notifications: VecDeque<NotificationItem>,
@@ -177,6 +179,7 @@ impl IslandState {
             hover_active: false,
             expanded: false,
             expanded_at: Instant::now(),
+            collapsed_at: Instant::now(),
             active_tab: ExpandedTab::Calendar,
             focused_control_index: None,
             media: None,
@@ -188,6 +191,7 @@ impl IslandState {
             controls: ControlsSnapshot::default(),
             calendar_year: now_local.year(),
             calendar_month: now_local.month(),
+            selected_date: now_local.date_naive(),
             notification_access: NotificationAccessState::Unavailable(
                 "Memeriksa izin notifikasi...".to_string(),
             ),
@@ -237,6 +241,33 @@ impl IslandState {
         let (y, m) = step_month(self.calendar_year, self.calendar_month, delta);
         self.calendar_year = y;
         self.calendar_month = m;
+    }
+
+    pub fn select_calendar_date(&mut self, date: NaiveDate) {
+        self.selected_date = date;
+        self.calendar_year = date.year();
+        self.calendar_month = date.month();
+    }
+
+    pub fn reset_calendar_today(&mut self, today: NaiveDate) {
+        self.selected_date = today;
+        self.calendar_year = today.year();
+        self.calendar_month = today.month();
+    }
+
+    pub fn open_expanded_from_hover(&mut self) {
+        self.expanded = true;
+        self.hover_active = false;
+        self.expanded_at = Instant::now();
+        self.focused_control_index = None;
+        if self.is_media_playing()
+            && matches!(self.current_mode, IslandMode::CompactMusic | IslandMode::SplitMusicPrayer)
+        {
+            self.active_tab = ExpandedTab::Music;
+        } else {
+            self.active_tab = ExpandedTab::Calendar;
+        }
+        self.tab_anim.snap(1.0);
     }
 
     pub fn prayer_status(&self, now_dt: NaiveDateTime) -> Option<PrayerStatus> {
@@ -447,6 +478,7 @@ impl IslandState {
         self.expanded = false;
         self.hover_active = false;
         self.focused_control_index = None;
+        self.collapsed_at = Instant::now();
     }
 
     pub fn toggle_expand(&mut self) {
@@ -645,5 +677,42 @@ mod tests {
 
         state.config.island.auto_slim_on_maximized = false;
         assert_eq!(state.target_mode(now_dt, t0), IslandMode::CompactMusic);
+    }
+
+    #[test]
+    fn calendar_select_date_jumps_month_and_resets_today() {
+        let mut state = make_state();
+        let target = NaiveDate::from_ymd_opt(2027, 1, 1).unwrap();
+        state.select_calendar_date(target);
+        assert_eq!(state.selected_date, target);
+        assert_eq!(state.calendar_year, 2027);
+        assert_eq!(state.calendar_month, 1);
+
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        state.reset_calendar_today(today);
+        assert_eq!(state.selected_date, today);
+        assert_eq!(state.calendar_year, 2026);
+        assert_eq!(state.calendar_month, 12);
+    }
+
+    #[test]
+    fn open_expanded_from_hover_picks_music_only_from_music_pill() {
+        let mut state = make_state();
+        state.media = Some(playing_media());
+        state.current_mode = IslandMode::Slim;
+        state.open_expanded_from_hover();
+        assert!(state.expanded);
+        assert_eq!(state.active_tab, ExpandedTab::Calendar);
+
+        state.collapse();
+        state.current_mode = IslandMode::CompactMusic;
+        state.open_expanded_from_hover();
+        assert_eq!(state.active_tab, ExpandedTab::Music);
+
+        state.collapse();
+        state.media = None;
+        state.current_mode = IslandMode::Standby;
+        state.open_expanded_from_hover();
+        assert_eq!(state.active_tab, ExpandedTab::Calendar);
     }
 }

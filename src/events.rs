@@ -94,6 +94,7 @@ pub enum AppEvent {
     SlimContextChanged(bool),
     ToggleIslandExpand,
     RefreshNotificationAccess,
+    RefreshWeather,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -152,6 +153,8 @@ pub enum UiAction {
     MediaNext,
     CalendarPrevMonth,
     CalendarNextMonth,
+    CalendarSelectDate(chrono::NaiveDate),
+    CalendarResetToday,
     RefreshWeather,
     ControlToggleDarkMode,
     ControlToggleMute,

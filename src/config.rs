@@ -48,6 +48,7 @@ pub struct IslandConfig {
     pub show_date_in_standby: bool,
     pub top_offset_px: i32,
     pub hover_delay_ms: u64,
+    pub hover_to_expand: bool,
     pub hide_in_fullscreen: bool,
     pub prayer_override_fullscreen: bool,
     pub auto_slim_on_maximized: bool,
@@ -62,6 +63,7 @@ impl Default for IslandConfig {
             show_date_in_standby: false,
             top_offset_px: 6,
             hover_delay_ms: 200,
+            hover_to_expand: true,
             hide_in_fullscreen: true,
             prayer_override_fullscreen: true,
             auto_slim_on_maximized: true,
@@ -371,6 +373,7 @@ mod tests {
         assert_eq!(loaded.island.style, IslandStyle::FlushNotch);
         assert!(loaded.island.show_date_in_standby);
         assert!(loaded.island.auto_slim_on_maximized);
+        assert!(loaded.island.hover_to_expand);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 

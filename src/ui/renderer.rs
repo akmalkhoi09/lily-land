@@ -1,15 +1,15 @@
 use crate::config::IslandStyle;
 use crate::events::{AlbumArt, ExpandedTab, PlaybackStatus, UiAction};
 use crate::services::calendar::{
-    build_month_grid, format_full_id_date, format_id_month_year, id_month_short, id_weekday_short,
-    upcoming_id_holiday,
+    build_month_grid, format_full_id_date, format_id_month_year, holiday_name, id_month_short,
+    id_weekday_short, upcoming_id_holiday,
 };
 use crate::services::lyrics::{active_line_index, LyricsState};
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::{format_countdown, PrayerName};
 use crate::services::weather::{WeatherIcon, WeatherState};
 use crate::state::{IslandMode, IslandState, PrayerLoadState};
-use chrono::{Datelike, Local, Timelike};
+use chrono::{Datelike, Local, Timelike, Weekday};
 use std::time::Instant;
 use windows::core::PCWSTR;
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -49,6 +49,7 @@ pub const ACCENT_EMERALD: u32 = 0x34D399;
 pub const TEXT_ON_ACCENT: u32 = 0x0A0A0C;
 pub const ACCENT_AMBER: u32 = 0xFBBF24;
 pub const TEXT_ERROR: u32 = 0xFCA5A5;
+pub const SKY_BG: u32 = 0x0E121B;
 
 fn color(hex: u32, alpha: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F {
@@ -382,7 +383,7 @@ impl IslandRenderer {
                     }
                 }
                 IslandMode::Expanded(tab) => {
-                    self.draw_expanded(ctx, d2d_factory, dw, pill_rect, state, tab, art_bmp.as_ref(), now, now_dt, &mut hits, &mut sliders, &brush);
+                    self.draw_expanded(ctx, d2d_factory, dw, pill_rect, state, tab, art_bmp.as_ref(), now, now_dt, reduced_motion, &mut hits, &mut sliders, &brush);
                 }
             }
         }
@@ -460,6 +461,7 @@ impl IslandRenderer {
         art_bmp: Option<&ID2D1Bitmap>,
         now: Instant,
         now_dt: chrono::NaiveDateTime,
+        reduced_motion: bool,
         hits: &mut Vec<HitRegion>,
         sliders: &mut Vec<SliderTrack>,
         brush: &ID2D1SolidColorBrush,
@@ -484,7 +486,7 @@ impl IslandRenderer {
         match tab {
             ExpandedTab::Music => self.draw_music_tab(ctx, dw, body, state, art_bmp, now, hits, brush),
             ExpandedTab::Calendar => self.draw_calendar_tab(ctx, dw, body, state, now_dt, hits, brush),
-            ExpandedTab::Prayer => self.draw_prayer_tab(ctx, factory, dw, body, state, now_dt, brush),
+            ExpandedTab::Prayer => self.draw_prayer_tab(ctx, factory, dw, body, state, now, now_dt, reduced_motion, brush),
             ExpandedTab::Weather => self.draw_weather_tab(ctx, dw, body, state, hits, brush),
             ExpandedTab::Notifications => self.draw_notifications_tab(ctx, body, state, hits, brush),
             ExpandedTab::Controls => self.draw_controls_tab(ctx, dw, body, state, hits, sliders, brush),
@@ -660,9 +662,20 @@ impl IslandRenderer {
         brush: &ID2D1SolidColorBrush,
     ) {
         let today = now_dt.date();
+        let viewing_away = state.selected_date != today
+            || state.calendar_year != today.year()
+            || state.calendar_month != today.month();
         let top_date = format_full_id_date(today);
-        self.draw_text(ctx, &top_date, &self.fmt_heading, D2D_RECT_F { right: body.right - 125.0, bottom: body.top + 22.0, ..body }, brush, TEXT_PRIMARY);
-        self.draw_text(ctx, &state.config.prayer.city_name, &self.fmt_meta_right, D2D_RECT_F { left: body.right - 125.0, bottom: body.top + 22.0, ..body }, brush, TEXT_SECONDARY);
+        if viewing_away {
+            self.draw_text(ctx, &top_date, &self.fmt_heading, D2D_RECT_F { right: body.right - 196.0, bottom: body.top + 22.0, ..body }, brush, TEXT_PRIMARY);
+            self.draw_text(ctx, &state.config.prayer.city_name, &self.fmt_meta_right, D2D_RECT_F { left: body.right - 196.0, right: body.right - 68.0, bottom: body.top + 22.0, ..body }, brush, TEXT_SECONDARY);
+            let reset_r = D2D_RECT_F { left: body.right - 60.0, top: body.top + 1.0, right: body.right, bottom: body.top + 21.0 };
+            self.draw_button(ctx, reset_r, "Hari ini", false, false, brush);
+            hits.push(HitRegion { rect: reset_r, action: UiAction::CalendarResetToday, is_interactive: true });
+        } else {
+            self.draw_text(ctx, &top_date, &self.fmt_heading, D2D_RECT_F { right: body.right - 125.0, bottom: body.top + 22.0, ..body }, brush, TEXT_PRIMARY);
+            self.draw_text(ctx, &state.config.prayer.city_name, &self.fmt_meta_right, D2D_RECT_F { left: body.right - 125.0, bottom: body.top + 22.0, ..body }, brush, TEXT_SECONDARY);
+        }
 
         let left_w = 216.0;
         let nav_y = body.top + 28.0;
@@ -693,12 +706,26 @@ impl IslandRenderer {
                 right: body.left + (col + 1.0) * cell_w,
                 bottom: grid_y + (row + 1.0) * cell_h,
             };
-            if cell.is_today {
+            let is_selected = cell.date == state.selected_date;
+            let center = D2D_POINT_2F { x: (cr.left + cr.right) * 0.5, y: (cr.top + cr.bottom) * 0.5 };
+            if cell.is_today && is_selected {
                 brush.SetColor(&color(ACCENT_EMERALD, 1.0));
-                ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: (cr.left + cr.right) * 0.5, y: (cr.top + cr.bottom) * 0.5 }, radiusX: 9.5, radiusY: 9.5 }, brush);
+                ctx.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: 9.5, radiusY: 9.5 }, brush);
+            } else if is_selected {
+                brush.SetColor(&color(SURFACE_ACTIVE_PILL, 1.0));
+                ctx.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: 9.5, radiusY: 9.5 }, brush);
+                brush.SetColor(&color(ACCENT_EMERALD, 1.0));
+                ctx.DrawEllipse(&D2D1_ELLIPSE { point: center, radiusX: 9.5, radiusY: 9.5 }, brush, 1.5, None);
+            } else if cell.is_today {
+                brush.SetColor(&color(SURFACE_ACCENT_TINT, 1.0));
+                ctx.FillEllipse(&D2D1_ELLIPSE { point: center, radiusX: 9.5, radiusY: 9.5 }, brush);
             }
-            let col_hex = if cell.is_today {
+            let col_hex = if cell.is_today && is_selected {
                 TEXT_ON_ACCENT
+            } else if is_selected {
+                TEXT_PRIMARY
+            } else if cell.is_today {
+                ACCENT_EMERALD
             } else if !cell.in_month {
                 BORDER_CONTROL
             } else if cell.is_holiday {
@@ -707,6 +734,7 @@ impl IslandRenderer {
                 TEXT_PRIMARY
             };
             self.draw_tabular_text(ctx, dw, &cell.day.to_string(), &self.fmt_tiny_center, cr, brush, col_hex);
+            hits.push(HitRegion { rect: cr, action: UiAction::CalendarSelectDate(cell.date), is_interactive: true });
         }
 
         // Right summary panel.
@@ -716,15 +744,38 @@ impl IslandRenderer {
 
         let rx = div_x + 14.0;
         let rw = (body.right - rx).max(80.0);
-        self.draw_text(ctx, "Hari ini", &self.fmt_body_med, D2D_RECT_F { left: rx, top: body.top + 28.0, right: rx + rw, bottom: body.top + 48.0 }, brush, TEXT_PRIMARY);
+        let sel = state.selected_date;
+        let panel_title = if sel == today {
+            "Hari ini".to_string()
+        } else {
+            format!("{}, {} {}", id_weekday_short(sel.weekday()), sel.day(), id_month_short(sel.month()))
+        };
+        self.draw_text(ctx, &panel_title, &self.fmt_body_med, D2D_RECT_F { left: rx, top: body.top + 28.0, right: rx + rw, bottom: body.top + 48.0 }, brush, TEXT_PRIMARY);
 
-        if let Some((name, dt, days)) = upcoming_id_holiday(today) {
-            let txt = if days == 0 {
-                format!("Libur hari ini: {name}")
+        if sel == today {
+            if let Some((name, dt, days)) = upcoming_id_holiday(today) {
+                let txt = if days == 0 {
+                    format!("Libur hari ini: {name}")
+                } else {
+                    format!("Libur berikutnya: {name} ({}, {} {}) ({days} hari lagi)", id_weekday_short(dt.weekday()), dt.day(), id_month_short(dt.month()))
+                };
+                self.draw_text(ctx, &txt, &self.fmt_meta_wrap, D2D_RECT_F { left: rx, top: body.top + 50.0, right: rx + rw, bottom: body.top + 96.0 }, brush, TEXT_SECONDARY);
+            }
+        } else {
+            let diff = (sel - today).num_days();
+            let offset_txt = if diff > 0 {
+                format!("{diff} hari lagi")
             } else {
-                format!("Libur berikutnya: {name} ({}, {} {}) ({days} hari lagi)", id_weekday_short(dt.weekday()), dt.day(), id_month_short(dt.month()))
+                format!("{} hari lalu", -diff)
             };
-            self.draw_text(ctx, &txt, &self.fmt_meta_wrap, D2D_RECT_F { left: rx, top: body.top + 50.0, right: rx + rw, bottom: body.top + 96.0 }, brush, TEXT_SECONDARY);
+            let (desc, desc_color) = if let Some(hname) = holiday_name(sel) {
+                (format!("Libur Nasional: {hname} ({offset_txt})"), ACCENT_AMBER)
+            } else if sel.weekday() == Weekday::Sun {
+                (format!("Akhir pekan (Minggu)  ·  {offset_txt}"), TEXT_SECONDARY)
+            } else {
+                (format!("Hari biasa  ·  {offset_txt}"), TEXT_SECONDARY)
+            };
+            self.draw_text(ctx, &desc, &self.fmt_meta_wrap, D2D_RECT_F { left: rx, top: body.top + 50.0, right: rx + rw, bottom: body.top + 96.0 }, brush, desc_color);
         }
 
         if let Some(ps) = state.prayer_status(now_dt) {
@@ -752,7 +803,9 @@ impl IslandRenderer {
         dw: &IDWriteFactory,
         body: D2D_RECT_F,
         state: &IslandState,
+        now: Instant,
         now_dt: chrono::NaiveDateTime,
+        reduced_motion: bool,
         brush: &ID2D1SolidColorBrush,
     ) {
         match &state.prayer {
@@ -777,41 +830,134 @@ impl IslandRenderer {
                 };
                 self.draw_tabular_text(ctx, dw, &right_lbl, &self.fmt_meta_right, D2D_RECT_F { left: body.right - 150.0, bottom: body.top + 22.0, ..body }, brush, ACCENT_EMERALD);
 
-                // Clean solar/day arc curve with current-time dot.
-                let arc_top = body.top + 32.0;
-                let arc_bot = body.top + 78.0;
-                brush.SetColor(&color(BORDER_HAIRLINE, 1.0));
-                ctx.DrawLine(D2D_POINT_2F { x: body.left, y: arc_bot }, D2D_POINT_2F { x: body.right, y: arc_bot }, brush, 1.0, None);
+                // Celestial sky backdrop card with live moon/sun and twinkling stars.
+                let sky_rect = D2D_RECT_F { left: body.left, top: body.top + 26.0, right: body.right, bottom: body.top + 82.0 };
+                let sky_rr = D2D1_ROUNDED_RECT { rect: sky_rect, radiusX: 12.0, radiusY: 12.0 };
+                brush.SetColor(&color(SKY_BG, 1.0));
+                ctx.FillRoundedRectangle(&sky_rr, brush);
+                ctx.PushAxisAlignedClip(&sky_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
 
-                let mid_x = (body.left + body.right) * 0.5;
+                let t_sec = if reduced_motion {
+                    0.0
+                } else {
+                    now.saturating_duration_since(self.started_at).as_secs_f32()
+                };
+                let sky_w = sky_rect.right - sky_rect.left;
+                let sky_h = sky_rect.bottom - sky_rect.top;
+
+                // 10 deterministic twinkling stars across the upper sky.
+                const STARS: [(f32, f32, f32, f32); 10] = [
+                    (0.08, 0.24, 1.1, 0.0),
+                    (0.16, 0.48, 0.9, 1.3),
+                    (0.24, 0.20, 1.4, 2.5),
+                    (0.35, 0.36, 1.0, 0.8),
+                    (0.45, 0.16, 1.1, 3.7),
+                    (0.56, 0.28, 1.5, 1.9),
+                    (0.67, 0.18, 1.0, 4.4),
+                    (0.76, 0.42, 1.2, 2.9),
+                    (0.85, 0.22, 1.3, 0.5),
+                    (0.93, 0.46, 0.9, 3.1),
+                ];
+                for (fx, fy, sr, phase) in STARS {
+                    let alpha = if reduced_motion {
+                        0.55
+                    } else {
+                        0.28 + 0.62 * (0.5 + 0.5 * (t_sec * 1.4 + phase).sin())
+                    };
+                    let sx = sky_rect.left + sky_w * fx;
+                    let sy = sky_rect.top + sky_h * fy;
+                    brush.SetColor(&color(TEXT_PRIMARY, alpha));
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: sx, y: sy }, radiusX: sr, radiusY: sr }, brush);
+                    if sr >= 1.35 && alpha > 0.72 {
+                        brush.SetColor(&color(TEXT_PRIMARY, alpha * 0.6));
+                        ctx.DrawLine(D2D_POINT_2F { x: sx - 3.0, y: sy }, D2D_POINT_2F { x: sx + 3.0, y: sy }, brush, 0.7, None);
+                        ctx.DrawLine(D2D_POINT_2F { x: sx, y: sy - 3.0 }, D2D_POINT_2F { x: sx, y: sy + 3.0 }, brush, 0.7, None);
+                    }
+                }
+
+                // Horizon and Bezier trajectory arc.
+                let ax0 = sky_rect.left + 16.0;
+                let ax1 = sky_rect.right - 16.0;
+                let arc_top = sky_rect.top + 8.0;
+                let arc_bot = sky_rect.bottom - 15.0;
+                let cp1 = D2D_POINT_2F { x: ax0 + 92.0, y: arc_top - 4.0 };
+                let cp2 = D2D_POINT_2F { x: ax1 - 92.0, y: arc_top - 4.0 };
+                let p0 = D2D_POINT_2F { x: ax0, y: arc_bot };
+                let p3 = D2D_POINT_2F { x: ax1, y: arc_bot };
+
+                brush.SetColor(&color(BORDER_HAIRLINE, 0.95));
+                ctx.DrawLine(D2D_POINT_2F { x: sky_rect.left, y: arc_bot }, D2D_POINT_2F { x: sky_rect.right, y: arc_bot }, brush, 1.0, None);
+
                 if let Ok(geo) = factory.CreatePathGeometry() {
                     if let Ok(sink) = geo.Open() {
-                        sink.BeginFigure(D2D_POINT_2F { x: body.left, y: arc_bot }, D2D1_FIGURE_BEGIN_HOLLOW);
-                        sink.AddBezier(&D2D1_BEZIER_SEGMENT {
-                            point1: D2D_POINT_2F { x: body.left + 100.0, y: arc_top },
-                            point2: D2D_POINT_2F { x: body.right - 100.0, y: arc_top },
-                            point3: D2D_POINT_2F { x: body.right, y: arc_bot },
-                        });
+                        sink.BeginFigure(p0, D2D1_FIGURE_BEGIN_HOLLOW);
+                        sink.AddBezier(&D2D1_BEZIER_SEGMENT { point1: cp1, point2: cp2, point3: p3 });
                         sink.EndFigure(D2D1_FIGURE_END_OPEN);
                         if sink.Close().is_ok() {
-                            brush.SetColor(&color(BORDER_CONTROL, 0.9));
-                            ctx.DrawGeometry(&geo, brush, 1.6, None);
+                            brush.SetColor(&color(BORDER_CONTROL, 0.85));
+                            ctx.DrawGeometry(&geo, brush, 1.4, None);
                         }
                     }
                 }
-                let day_frac = ((now_dt.hour() * 60 + now_dt.minute()) as f32 / 1440.0).clamp(0.0, 1.0);
-                let dot_x = body.left + (body.right - body.left) * day_frac;
-                let dot_y = arc_bot - (arc_bot - arc_top) * 0.72 * (std::f32::consts::PI * day_frac).sin();
-                brush.SetColor(&color(ACCENT_EMERALD, 1.0));
-                ctx.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: dot_x, y: dot_y }, radiusX: 4.5, radiusY: 4.5 }, brush);
-                let _ = mid_x;
+
+                // 5 prayer milestone dots placed at actual day fractions along the Bezier curve.
+                let next_name = ps.map(|s| s.next_name);
+                for (name, time) in today.times {
+                    let frac = ((time.hour() * 3600 + time.minute() * 60 + time.second()) as f32 / 86400.0).clamp(0.0, 1.0);
+                    let pt = cubic_bezier_pt(p0, cp1, cp2, p3, frac);
+                    let is_next = next_name == Some(name);
+                    if is_next {
+                        brush.SetColor(&color(ACCENT_EMERALD, 0.25));
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 6.0, radiusY: 6.0 }, brush);
+                        brush.SetColor(&color(ACCENT_EMERALD, 1.0));
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 3.1, radiusY: 3.1 }, brush);
+                    } else {
+                        brush.SetColor(&color(TEXT_SECONDARY, 0.85));
+                        ctx.FillEllipse(&D2D1_ELLIPSE { point: pt, radiusX: 2.1, radiusY: 2.1 }, brush);
+                    }
+                }
+
+                // Live celestial orb tracking exact clock seconds.
+                let secs_today = now_dt.hour() * 3600 + now_dt.minute() * 60 + now_dt.second();
+                let day_frac = (secs_today as f32 / 86400.0).clamp(0.0, 1.0);
+                let orb = cubic_bezier_pt(p0, cp1, cp2, p3, day_frac);
+                let is_night = secs_today < 19_800 || secs_today >= 64_800;
+                if is_night {
+                    brush.SetColor(&color(TEXT_PRIMARY, 0.14));
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: orb, radiusX: 11.5, radiusY: 11.5 }, brush);
+                    brush.SetColor(&color(TEXT_PRIMARY, 1.0));
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: orb, radiusX: 6.0, radiusY: 6.0 }, brush);
+                    brush.SetColor(&color(SKY_BG, 1.0));
+                    ctx.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point: D2D_POINT_2F { x: orb.x + 2.6, y: orb.y - 1.5 },
+                            radiusX: 5.0,
+                            radiusY: 5.0,
+                        },
+                        brush,
+                    );
+                } else {
+                    brush.SetColor(&color(ACCENT_AMBER, 0.22));
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: orb, radiusX: 11.5, radiusY: 11.5 }, brush);
+                    brush.SetColor(&color(ACCENT_AMBER, 1.0));
+                    ctx.FillEllipse(&D2D1_ELLIPSE { point: orb, radiusX: 5.6, radiusY: 5.6 }, brush);
+                }
+
+                // Subtle horizon clock marks.
+                let lbl_top = arc_bot;
+                self.draw_text(ctx, "00:00", &self.fmt_tiny_left, D2D_RECT_F { left: ax0, top: lbl_top, right: ax0 + 44.0, bottom: sky_rect.bottom - 1.0 }, brush, TEXT_MUTED);
+                self.draw_text(ctx, "12:00", &self.fmt_tiny_center, D2D_RECT_F { left: (ax0 + ax1) * 0.5 - 24.0, top: lbl_top, right: (ax0 + ax1) * 0.5 + 24.0, bottom: sky_rect.bottom - 1.0 }, brush, TEXT_MUTED);
+                self.draw_text(ctx, "24:00", &self.fmt_meta_right, D2D_RECT_F { left: ax1 - 44.0, top: lbl_top, right: ax1, bottom: sky_rect.bottom - 1.0 }, brush, TEXT_MUTED);
+
+                ctx.PopAxisAlignedClip();
+                brush.SetColor(&color(BORDER_HAIRLINE, 0.9));
+                ctx.DrawRoundedRectangle(&sky_rr, brush, 1.0, None);
 
                 // 5 horizontal prayer cards.
                 let gap = 6.0;
                 let cw = (body.right - body.left - gap * 4.0) / 5.0;
                 let cy_top = body.top + 88.0;
                 let cy_bot = body.bottom - 2.0;
-                let next_name = ps.map(|s| s.next_name);
                 for (i, (name, time)) in today.times.iter().enumerate() {
                     let cx = body.left + i as f32 * (cw + gap);
                     let cr = D2D_RECT_F { left: cx, top: cy_top, right: cx + cw, bottom: cy_bot };
@@ -1230,6 +1376,26 @@ unsafe fn draw_flush_notch(
     }
 }
 
+fn cubic_bezier_pt(
+    p0: D2D_POINT_2F,
+    p1: D2D_POINT_2F,
+    p2: D2D_POINT_2F,
+    p3: D2D_POINT_2F,
+    t: f32,
+) -> D2D_POINT_2F {
+    let u = 1.0 - t;
+    let uu = u * u;
+    let tt = t * t;
+    let w0 = uu * u;
+    let w1 = 3.0 * uu * t;
+    let w2 = 3.0 * u * tt;
+    let w3 = tt * t;
+    D2D_POINT_2F {
+        x: w0 * p0.x + w1 * p1.x + w2 * p2.x + w3 * p3.x,
+        y: w0 * p0.y + w1 * p1.y + w2 * p2.y + w3 * p3.y,
+    }
+}
+
 fn inset(r: D2D_RECT_F, dx: f32, dy: f32) -> D2D_RECT_F {
     D2D_RECT_F { left: r.left + dx, top: r.top + dy, right: r.right - dx, bottom: r.bottom - dy }
 }
@@ -1276,5 +1442,8 @@ mod tests {
         assert!(contrast_ratio(TEXT_PRIMARY, SURFACE_ELEVATED) >= 4.5);
         assert!(contrast_ratio(TEXT_SECONDARY, SURFACE_ELEVATED) >= 4.5);
         assert!(contrast_ratio(TEXT_PRIMARY, SURFACE_ACTIVE_PILL) >= 4.5);
+        assert!(contrast_ratio(TEXT_PRIMARY, SKY_BG) >= 4.5);
+        assert!(contrast_ratio(TEXT_MUTED, SKY_BG) >= 4.5);
+        assert!(contrast_ratio(ACCENT_EMERALD, SKY_BG) >= 4.5);
     }
 }
