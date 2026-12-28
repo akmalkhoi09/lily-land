@@ -1105,7 +1105,7 @@ impl DashboardState {
             ("Tanggal di Jam Standby", "Tampilkan hari dan tanggal singkat di samping jam saat idle", cfg.island.show_date_in_standby, DashAction::ToggleStandbyDate),
             ("Sembunyi saat Fullscreen", "Otomatis hilang saat game atau video layar penuh", cfg.island.hide_in_fullscreen, DashAction::ToggleHideFullscreen),
             ("Pengingat Sholat saat Fullscreen", "Tetap tampil singkat ketika masuk waktu sholat", cfg.island.prayer_override_fullscreen, DashAction::TogglePrayerFullscreen),
-            ("Mengecil Otomatis", "Jadi strip tipis saat browser atau jendela maximized aktif", cfg.island.auto_slim_on_maximized, DashAction::ToggleAutoSlim),
+            ("Mengecil Otomatis", "Jadi kapsul jam kecil saat browser atau jendela maximized aktif", cfg.island.auto_slim_on_maximized, DashAction::ToggleAutoSlim),
             ("Notifikasi Windows di Island", "Tangkap banner dari WhatsApp, Discord, dan aplikasi lain", cfg.notifications.enabled, DashAction::ToggleNotificationsEnabled),
             ("Jalankan saat Windows Nyala", "Aktif otomatis di tray saat masuk Windows", cfg.general.auto_start, DashAction::ToggleAutoStart),
         ];

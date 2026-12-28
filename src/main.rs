@@ -7,10 +7,12 @@ mod state;
 mod ui;
 
 use config::{cache_dir, config_path, spawn_config_watcher, AppConfig};
+use services::controls::ControlsService;
 use services::lyrics::LyricsService;
 use services::notifications::NotificationService;
 use services::prayer::PrayerService;
 use services::smtc::SmtcService;
+use services::weather::WeatherService;
 use std::sync::mpsc;
 
 #[cfg(windows)]
@@ -78,9 +80,17 @@ fn main() {
     let (app_tx, app_rx) = mpsc::channel();
     let _cfg_watcher = spawn_config_watcher(cfg_path, app_tx.clone());
     let lyrics_svc = LyricsService::spawn(cache_root.clone(), app_tx.clone());
-    let prayer_svc = PrayerService::spawn(cache_root, cfg.prayer.clone(), app_tx.clone());
+    let prayer_svc = PrayerService::spawn(cache_root.clone(), cfg.prayer.clone(), app_tx.clone());
+    let weather_svc = WeatherService::spawn(
+        cache_root,
+        cfg.prayer.latitude,
+        cfg.prayer.longitude,
+        app_tx.clone(),
+    );
+    let controls_svc = ControlsService::spawn(app_tx.clone());
     let smtc_svc = SmtcService::spawn(cfg.media.ignored_apps.clone(), app_tx.clone());
-    let notif_svc = NotificationService::spawn(cfg.notifications.ignored_apps.clone(), app_tx.clone());
+    let notif_svc =
+        NotificationService::spawn(cfg.notifications.ignored_apps.clone(), app_tx.clone());
 
     ui::run_app(
         cfg,
@@ -90,6 +100,8 @@ fn main() {
         app_rx,
         lyrics_svc,
         prayer_svc,
+        weather_svc,
+        controls_svc,
         smtc_svc,
         notif_svc,
     );

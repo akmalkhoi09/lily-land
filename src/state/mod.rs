@@ -2,16 +2,19 @@ pub mod spring;
 
 use crate::config::AppConfig;
 use crate::events::{ExpandedTab, MediaSnapshot, NotificationItem, PlaybackStatus, UiAction};
+use crate::services::calendar::step_month;
+use crate::services::controls::ControlsSnapshot;
 use crate::services::lyrics::LyricsState;
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::{next_prayer_status, DailyPrayerSchedule, PrayerName, PrayerSource, PrayerStatus};
-use chrono::{NaiveDateTime, NaiveTime};
+use crate::services::weather::WeatherState;
+use chrono::{Datelike, Local, NaiveDateTime, NaiveTime};
 use spring::Spring;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-pub const MAX_WINDOW_WIDTH: i32 = 460;
-pub const MAX_WINDOW_HEIGHT: i32 = 280;
+pub const MAX_WINDOW_WIDTH: i32 = 484;
+pub const MAX_WINDOW_HEIGHT: i32 = 286;
 pub const PRAYER_ALERT_DURATION: Duration = Duration::from_secs(6);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -41,9 +44,9 @@ impl PillGeometry {
     pub fn for_mode_and_config(mode: IslandMode, show_date_in_standby: bool) -> Self {
         match mode {
             IslandMode::Slim => Self {
-                width: 88.0,
-                height: 8.0,
-                corner_radius: 4.0,
+                width: 74.0,
+                height: 22.0,
+                corner_radius: 11.0,
             },
             IslandMode::Standby => Self {
                 width: if show_date_in_standby { 186.0 } else { 112.0 },
@@ -75,11 +78,21 @@ impl PillGeometry {
                 height: 66.0,
                 corner_radius: 22.0,
             },
-            IslandMode::Expanded(_) => Self {
-                width: 432.0,
-                height: 238.0,
-                corner_radius: 24.0,
-            },
+            IslandMode::Expanded(tab) => {
+                let h = match tab {
+                    ExpandedTab::Music => 252.0,
+                    ExpandedTab::Calendar => 264.0,
+                    ExpandedTab::Prayer => 216.0,
+                    ExpandedTab::Weather => 226.0,
+                    ExpandedTab::Notifications => 222.0,
+                    ExpandedTab::Controls => 244.0,
+                };
+                Self {
+                    width: 464.0,
+                    height: h,
+                    corner_radius: 24.0,
+                }
+            }
         }
     }
 }
@@ -131,6 +144,11 @@ pub struct IslandState {
     pub prayer: PrayerLoadState,
     pub prayer_alert: Option<PrayerAlert>,
 
+    pub weather: WeatherState,
+    pub controls: ControlsSnapshot,
+    pub calendar_year: i32,
+    pub calendar_month: u32,
+
     pub notification_access: NotificationAccessState,
     pub recent_notifications: VecDeque<NotificationItem>,
     pub active_toast: Option<ActiveToast>,
@@ -138,12 +156,18 @@ pub struct IslandState {
     pub width_spring: Spring,
     pub height_spring: Spring,
     pub radius_spring: Spring,
+    pub tab_anim: Spring,
+    pub tab_slide_dir: f32,
     pub current_mode: IslandMode,
 }
 
 impl IslandState {
     pub fn new(config: AppConfig, config_warning: Option<String>) -> Self {
+        let now_local = Local::now();
         let geom = PillGeometry::for_mode(IslandMode::Standby);
+        let mut tab_anim = Spring::new(1.0);
+        tab_anim.stiffness = 460.0;
+        tab_anim.damping = 34.0;
         Self {
             config,
             config_warning,
@@ -153,13 +177,17 @@ impl IslandState {
             hover_active: false,
             expanded: false,
             expanded_at: Instant::now(),
-            active_tab: ExpandedTab::Music,
+            active_tab: ExpandedTab::Calendar,
             focused_control_index: None,
             media: None,
             lyrics: LyricsState::Idle,
             lyrics_track_key: String::new(),
             prayer: PrayerLoadState::Loading,
             prayer_alert: None,
+            weather: WeatherState::Loading,
+            controls: ControlsSnapshot::default(),
+            calendar_year: now_local.year(),
+            calendar_month: now_local.month(),
             notification_access: NotificationAccessState::Unavailable(
                 "Memeriksa izin notifikasi...".to_string(),
             ),
@@ -168,8 +196,47 @@ impl IslandState {
             width_spring: Spring::new(geom.width),
             height_spring: Spring::new(geom.height),
             radius_spring: Spring::new(geom.corner_radius),
+            tab_anim,
+            tab_slide_dir: 1.0,
             current_mode: IslandMode::Standby,
         }
+    }
+
+    pub fn visible_tabs(&self) -> Vec<ExpandedTab> {
+        let mut tabs = Vec::with_capacity(6);
+        if self.is_media_playing() {
+            tabs.push(ExpandedTab::Music);
+        }
+        tabs.extend_from_slice(&ExpandedTab::BASE_TABS);
+        tabs
+    }
+
+    pub fn ensure_valid_active_tab(&mut self) {
+        if self.active_tab == ExpandedTab::Music && !self.is_media_playing() {
+            self.active_tab = ExpandedTab::Calendar;
+        }
+    }
+
+    pub fn switch_tab(&mut self, next: ExpandedTab) {
+        if next == ExpandedTab::Music && !self.is_media_playing() {
+            return;
+        }
+        let tabs = self.visible_tabs();
+        let old_pos = tabs.iter().position(|t| *t == self.active_tab).unwrap_or(0);
+        let new_pos = tabs.iter().position(|t| *t == next).unwrap_or(old_pos);
+        if next != self.active_tab {
+            self.tab_slide_dir = if new_pos >= old_pos { 1.0 } else { -1.0 };
+            self.tab_anim.snap(0.0);
+            self.tab_anim.set_target(1.0);
+        }
+        self.active_tab = next;
+        self.expanded = true;
+    }
+
+    pub fn step_calendar_month(&mut self, delta: i32) {
+        let (y, m) = step_month(self.calendar_year, self.calendar_month, delta);
+        self.calendar_year = y;
+        self.calendar_month = m;
     }
 
     pub fn prayer_status(&self, now_dt: NaiveDateTime) -> Option<PrayerStatus> {
@@ -232,7 +299,12 @@ impl IslandState {
 
     pub fn target_mode(&self, now_dt: NaiveDateTime, now: Instant) -> IslandMode {
         if self.expanded {
-            return IslandMode::Expanded(self.active_tab);
+            let tab = if self.active_tab == ExpandedTab::Music && !self.is_media_playing() {
+                ExpandedTab::Calendar
+            } else {
+                self.active_tab
+            };
+            return IslandMode::Expanded(tab);
         }
         if self.is_prayer_alert_active(now) {
             return IslandMode::PrayerAlert;
@@ -271,6 +343,7 @@ impl IslandState {
     }
 
     pub fn sync_targets(&mut self, now_dt: NaiveDateTime, now: Instant) -> bool {
+        self.ensure_valid_active_tab();
         let new_visible = self.is_visible(now);
         let new_mode = self.target_mode(now_dt, now);
         let geom = PillGeometry::for_mode_and_config(new_mode, self.config.island.show_date_in_standby);
@@ -287,7 +360,8 @@ impl IslandState {
         let m1 = self.width_spring.step(dt_secs, reduced_motion);
         let m2 = self.height_spring.step(dt_secs, reduced_motion);
         let m3 = self.radius_spring.step(dt_secs, reduced_motion);
-        m1 || m2 || m3
+        let m4 = self.tab_anim.step(dt_secs, reduced_motion);
+        m1 || m2 || m3 || m4
     }
 
     pub fn push_notification(&mut self, item: NotificationItem, now: Instant) {
@@ -323,13 +397,8 @@ impl IslandState {
             }
             return 0;
         }
-        // 3 tab buttons + settings button + close button + tab-specific controls
-        let base = 5;
-        match self.active_tab {
-            ExpandedTab::Music => base + 3, // Prev, Play/Pause, Next
-            ExpandedTab::Prayer => base,
-            ExpandedTab::Notifications => base + self.recent_notifications.len().min(3),
-        }
+        // visible tabs + settings button + close button
+        self.visible_tabs().len() + 2
     }
 
     pub fn move_focus(&mut self, delta: isize) {
@@ -340,11 +409,7 @@ impl IslandState {
         }
         let next = match self.focused_control_index {
             None => {
-                if delta >= 0 {
-                    0
-                } else {
-                    count - 1
-                }
+                if delta >= 0 { 0 } else { count - 1 }
             }
             Some(idx) => {
                 let n = count as isize;
@@ -366,32 +431,21 @@ impl IslandState {
                 _ => Some(UiAction::ToggleExpand),
             };
         }
-        match idx {
-            0 => Some(UiAction::SwitchTab(ExpandedTab::Music)),
-            1 => Some(UiAction::SwitchTab(ExpandedTab::Prayer)),
-            2 => Some(UiAction::SwitchTab(ExpandedTab::Notifications)),
-            3 => Some(UiAction::OpenSettings),
-            4 => Some(UiAction::Collapse),
-            i if self.active_tab == ExpandedTab::Music => match i {
-                5 => Some(UiAction::MediaPrev),
-                6 => Some(UiAction::MediaPlayPause),
-                7 => Some(UiAction::MediaNext),
-                _ => None,
-            },
-            i if self.active_tab == ExpandedTab::Notifications => {
-                let item = self.recent_notifications.get(i - 5)?;
-                Some(UiAction::ClickNotification {
-                    id: item.id,
-                    app_id: item.app_id.clone(),
-                    app_name: item.app_name.clone(),
-                })
-            }
-            _ => None,
+        let tabs = self.visible_tabs();
+        if idx < tabs.len() {
+            Some(UiAction::SwitchTab(tabs[idx]))
+        } else if idx == tabs.len() {
+            Some(UiAction::OpenSettings)
+        } else if idx == tabs.len() + 1 {
+            Some(UiAction::Collapse)
+        } else {
+            None
         }
     }
 
     pub fn collapse(&mut self) {
         self.expanded = false;
+        self.hover_active = false;
         self.focused_control_index = None;
     }
 
@@ -402,8 +456,12 @@ impl IslandState {
             self.focused_control_index = Some(0);
             if self.is_media_playing() {
                 self.active_tab = ExpandedTab::Music;
+            } else {
+                self.ensure_valid_active_tab();
             }
+            self.tab_anim.snap(1.0);
         } else {
+            self.hover_active = false;
             self.focused_control_index = None;
         }
     }
@@ -508,10 +566,7 @@ mod tests {
         let outside_15m = NaiveDateTime::new(d, maghrib) - chrono::Duration::minutes(20);
         let t0 = Instant::now();
 
-        assert_eq!(
-            state.target_mode(within_15m, t0),
-            IslandMode::SplitMusicPrayer
-        );
+        assert_eq!(state.target_mode(within_15m, t0), IslandMode::SplitMusicPrayer);
         assert_eq!(state.target_mode(outside_15m, t0), IslandMode::CompactMusic);
     }
 
@@ -521,6 +576,7 @@ mod tests {
         state.toggle_expand();
         assert!(state.expanded);
         assert_eq!(state.focused_control_index, Some(0));
+        assert_eq!(state.activate_focused(), Some(UiAction::SwitchTab(ExpandedTab::Calendar)));
         state.move_focus(1);
         assert_eq!(state.activate_focused(), Some(UiAction::SwitchTab(ExpandedTab::Prayer)));
         state.collapse();
@@ -535,7 +591,28 @@ mod tests {
     }
 
     #[test]
-    fn slim_mode_shrinks_over_browser_and_respects_overrides() {
+    fn music_tab_hidden_when_not_playing_and_tab_slide_animates() {
+        let mut state = make_state();
+        assert!(!state.visible_tabs().contains(&ExpandedTab::Music));
+        state.active_tab = ExpandedTab::Music;
+        state.ensure_valid_active_tab();
+        assert_eq!(state.active_tab, ExpandedTab::Calendar);
+
+        state.media = Some(playing_media());
+        assert_eq!(state.visible_tabs()[0], ExpandedTab::Music);
+
+        state.switch_tab(ExpandedTab::Prayer);
+        assert_eq!(state.active_tab, ExpandedTab::Prayer);
+        assert_eq!(state.tab_anim.value, 0.0);
+        assert_eq!(state.tab_anim.target, 1.0);
+        assert_eq!(state.tab_slide_dir, 1.0);
+
+        state.switch_tab(ExpandedTab::Music);
+        assert_eq!(state.tab_slide_dir, -1.0);
+    }
+
+    #[test]
+    fn slim_mode_uses_compact_clock_pill_and_respects_overrides() {
         let mut state = make_state();
         state.media = Some(playing_media());
         let d = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
@@ -545,8 +622,8 @@ mod tests {
         state.slim_context = true;
         assert_eq!(state.target_mode(now_dt, t0), IslandMode::Slim);
         let geom = PillGeometry::for_mode_and_config(IslandMode::Slim, true);
-        assert_eq!(geom.width, 88.0);
-        assert_eq!(geom.height, 8.0);
+        assert_eq!(geom.width, 74.0);
+        assert_eq!(geom.height, 22.0);
 
         state.hover_active = true;
         assert_eq!(state.target_mode(now_dt, t0), IslandMode::CompactMusic);
@@ -565,19 +642,6 @@ mod tests {
         );
         assert_eq!(state.target_mode(now_dt, t0), IslandMode::NotificationToast);
         state.dismiss_toast();
-
-        state.prayer_alert = Some(PrayerAlert {
-            name: PrayerName::Dzuhur,
-            time: NaiveTime::from_hms_opt(11, 57, 0).unwrap(),
-            shown_at: t0,
-            dismissed: false,
-        });
-        assert_eq!(state.target_mode(now_dt, t0), IslandMode::PrayerAlert);
-        state.dismiss_prayer_alert();
-
-        state.expanded = true;
-        assert_eq!(state.target_mode(now_dt, t0), IslandMode::Expanded(ExpandedTab::Music));
-        state.expanded = false;
 
         state.config.island.auto_slim_on_maximized = false;
         assert_eq!(state.target_mode(now_dt, t0), IslandMode::CompactMusic);

@@ -1,0 +1,196 @@
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CalendarCell {
+    pub day: u32,
+    pub in_month: bool,
+    pub is_today: bool,
+    pub is_holiday: bool,
+}
+
+// Curated Indonesian national holidays (2026-2027).
+const ID_HOLIDAYS: &[(i32, u32, u32, &str)] = &[
+    (2026, 1, 1, "Tahun Baru Masehi"),
+    (2026, 1, 16, "Isra Miraj"),
+    (2026, 2, 17, "Tahun Baru Imlek"),
+    (2026, 3, 19, "Hari Suci Nyepi"),
+    (2026, 3, 21, "Idul Fitri 1447 H"),
+    (2026, 3, 22, "Idul Fitri 1447 H"),
+    (2026, 4, 3, "Wafat Yesus Kristus"),
+    (2026, 5, 1, "Hari Buruh Internasional"),
+    (2026, 5, 14, "Kenaikan Yesus Kristus"),
+    (2026, 5, 27, "Idul Adha 1447 H"),
+    (2026, 5, 31, "Hari Raya Waisak"),
+    (2026, 6, 1, "Hari Lahir Pancasila"),
+    (2026, 6, 16, "Tahun Baru Islam 1448 H"),
+    (2026, 8, 17, "Hari Kemerdekaan RI"),
+    (2026, 8, 25, "Maulid Nabi Muhammad"),
+    (2026, 12, 25, "Hari Raya Natal"),
+    (2027, 1, 1, "Tahun Baru Masehi"),
+    (2027, 1, 5, "Isra Miraj"),
+    (2027, 2, 6, "Tahun Baru Imlek"),
+    (2027, 3, 9, "Hari Suci Nyepi"),
+    (2027, 3, 10, "Idul Fitri 1448 H"),
+    (2027, 3, 11, "Idul Fitri 1448 H"),
+    (2027, 3, 26, "Wafat Yesus Kristus"),
+    (2027, 5, 1, "Hari Buruh Internasional"),
+    (2027, 5, 6, "Kenaikan Yesus Kristus"),
+    (2027, 5, 17, "Idul Adha 1448 H"),
+    (2027, 5, 20, "Hari Raya Waisak"),
+    (2027, 6, 1, "Hari Lahir Pancasila"),
+    (2027, 6, 6, "Tahun Baru Islam 1449 H"),
+    (2027, 8, 15, "Maulid Nabi Muhammad"),
+    (2027, 8, 17, "Hari Kemerdekaan RI"),
+    (2027, 12, 25, "Hari Raya Natal"),
+];
+
+pub fn is_id_holiday(date: NaiveDate) -> bool {
+    ID_HOLIDAYS
+        .iter()
+        .any(|(y, m, d, _)| *y == date.year() && *m == date.month() && *d == date.day())
+}
+
+pub fn upcoming_id_holiday(today: NaiveDate) -> Option<(&'static str, NaiveDate, i64)> {
+    ID_HOLIDAYS
+        .iter()
+        .filter_map(|(y, m, d, name)| {
+            let dt = NaiveDate::from_ymd_opt(*y, *m, *d)?;
+            let diff = (dt - today).num_days();
+            if diff >= 0 {
+                Some((*name, dt, diff))
+            } else {
+                None
+            }
+        })
+        .min_by_key(|(_, _, diff)| *diff)
+}
+
+pub fn build_month_grid(year: i32, month: u32, today: NaiveDate) -> Vec<CalendarCell> {
+    let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(today);
+    let offset = first.weekday().num_days_from_monday() as i64;
+    let start = first - Duration::days(offset);
+    let mut cells = Vec::with_capacity(42);
+    for i in 0..42i64 {
+        let d = start + Duration::days(i);
+        cells.push(CalendarCell {
+            day: d.day(),
+            in_month: d.month() == month && d.year() == year,
+            is_today: d == today,
+            is_holiday: is_id_holiday(d) || d.weekday() == Weekday::Sun,
+        });
+    }
+    cells
+}
+
+pub fn step_month(year: i32, month: u32, delta: i32) -> (i32, u32) {
+    let total = year * 12 + (month as i32 - 1) + delta;
+    let y = total.div_euclid(12);
+    let m = (total.rem_euclid(12) + 1) as u32;
+    (y, m)
+}
+
+pub fn id_weekday_full(w: Weekday) -> &'static str {
+    match w {
+        Weekday::Mon => "Senin",
+        Weekday::Tue => "Selasa",
+        Weekday::Wed => "Rabu",
+        Weekday::Thu => "Kamis",
+        Weekday::Fri => "Jumat",
+        Weekday::Sat => "Sabtu",
+        Weekday::Sun => "Minggu",
+    }
+}
+
+pub fn id_month_full(month: u32) -> &'static str {
+    match month {
+        1 => "Januari",
+        2 => "Februari",
+        3 => "Maret",
+        4 => "April",
+        5 => "Mei",
+        6 => "Juni",
+        7 => "Juli",
+        8 => "Agustus",
+        9 => "September",
+        10 => "Oktober",
+        11 => "November",
+        _ => "Desember",
+    }
+}
+
+pub fn id_weekday_short(w: Weekday) -> &'static str {
+    match w {
+        Weekday::Mon => "Sen",
+        Weekday::Tue => "Sel",
+        Weekday::Wed => "Rab",
+        Weekday::Thu => "Kam",
+        Weekday::Fri => "Jum",
+        Weekday::Sat => "Sab",
+        Weekday::Sun => "Min",
+    }
+}
+
+pub fn id_month_short(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "Mei",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Agu",
+        9 => "Sep",
+        10 => "Okt",
+        11 => "Nov",
+        _ => "Des",
+    }
+}
+
+pub fn format_full_id_date(date: NaiveDate) -> String {
+    format!(
+        "{}, {} {} {}",
+        id_weekday_full(date.weekday()),
+        date.day(),
+        id_month_full(date.month()),
+        date.year()
+    )
+}
+
+pub fn format_id_month_year(year: i32, month: u32) -> String {
+    format!("{} {year}", id_month_full(month))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn december_2026_grid_starts_on_tuesday_with_42_cells() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let grid = build_month_grid(2026, 12, today);
+        assert_eq!(grid.len(), 42);
+        assert!(!grid[0].in_month);
+        assert_eq!(grid[0].day, 30);
+        assert!(grid[1].in_month);
+        assert_eq!(grid[1].day, 1);
+        let today_cell = grid.iter().find(|c| c.is_today).expect("today must exist");
+        assert_eq!(today_cell.day, 29);
+        assert!(grid.iter().any(|c| c.in_month && c.day == 25 && c.is_holiday));
+    }
+
+    #[test]
+    fn upcoming_holiday_from_dec_29_2026_is_new_year() {
+        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
+        let (name, dt, days) = upcoming_id_holiday(today).expect("holiday should exist");
+        assert_eq!(name, "Tahun Baru Masehi");
+        assert_eq!(dt, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
+        assert_eq!(days, 3);
+    }
+
+    #[test]
+    fn step_month_rolls_year_boundaries() {
+        assert_eq!(step_month(2026, 12, 1), (2027, 1));
+        assert_eq!(step_month(2027, 1, -1), (2026, 12));
+    }
+}

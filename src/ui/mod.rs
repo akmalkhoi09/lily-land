@@ -5,14 +5,16 @@ pub mod tray;
 
 use crate::config::{config_path, AppConfig, IslandStyle};
 use crate::events::{AppEvent, ExpandedTab, MediaCommand, NotificationCommand, UiAction};
+use crate::services::controls::{ControlCommand, ControlsService};
 use crate::services::lyrics::{LyricsRequest, LyricsService, LyricsState};
 use crate::services::notifications::NotificationService;
 use crate::services::prayer::PrayerService;
 use crate::services::smtc::SmtcService;
+use crate::services::weather::WeatherService;
 use crate::state::{IslandMode, IslandState, PrayerAlert, PrayerLoadState, MAX_WINDOW_HEIGHT, MAX_WINDOW_WIDTH};
 use chrono::Local;
 use dcomp::DCompContext;
-use renderer::{HitRegion, IslandRenderer};
+use renderer::{HitRegion, IslandRenderer, SliderKind, SliderTrack};
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
@@ -27,8 +29,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, TrackMouseEvent, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_WIN,
-    TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    RegisterHotKey, ReleaseCapture, SetCapture, TrackMouseEvent, UnregisterHotKey,
+    HOT_KEY_MODIFIERS, MOD_ALT, MOD_WIN, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE, VK_RETURN,
+    VK_SHIFT, VK_SPACE, VK_TAB,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics,
@@ -37,8 +40,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN,
     SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOWNA,
     WM_ACTIVATE, WM_APP, WM_DESTROY, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WA_INACTIVE, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WA_INACTIVE,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 
 pub const WM_OPEN_DASHBOARD: u32 = WM_APP + 20;
@@ -47,6 +51,7 @@ const HOTKEY_TOGGLE_ID: i32 = 1;
 const TIMER_ANIM: usize = 1;
 const TIMER_TICK: usize = 2;
 const TIMER_HOVER: usize = 3;
+const TIMER_LEAVE_COLLAPSE: usize = 4;
 
 pub struct AppController {
     hwnd: HWND,
@@ -58,6 +63,8 @@ pub struct AppController {
     app_rx: Receiver<AppEvent>,
     lyrics_svc: LyricsService,
     prayer_svc: PrayerService,
+    weather_svc: WeatherService,
+    controls_svc: ControlsService,
     smtc_svc: SmtcService,
     notif_svc: NotificationService,
 
@@ -66,10 +73,14 @@ pub struct AppController {
     last_rgn_key: Option<(i32, i32, i32, i32, i32, bool)>,
     last_window_y: i32,
     last_hits: Vec<HitRegion>,
+    last_sliders: Vec<SliderTrack>,
+    dragging_slider: Option<(SliderKind, D2D_RECT_F)>,
+    last_brightness_sent: Instant,
     last_frame_at: Instant,
     anim_timer_running: bool,
     hover_tracking: bool,
     hover_timer_armed: bool,
+    leave_timer_armed: bool,
     window_shown: bool,
     last_clock_min: u32,
 }
@@ -176,7 +187,8 @@ impl AppController {
     fn needs_anim_timer(&self) -> bool {
         let springs_moving = !self.state.width_spring.is_settled()
             || !self.state.height_spring.is_settled()
-            || !self.state.radius_spring.is_settled();
+            || !self.state.radius_spring.is_settled()
+            || !self.state.tab_anim.is_settled();
         let eq_active = self.state.visible
             && !self.reduced_motion()
             && self.state.is_media_playing()
@@ -265,6 +277,7 @@ impl AppController {
         self.last_pill_rect = out.pill_rect;
         self.last_pill_radius = out.corner_radius;
         self.last_hits = out.hits;
+        self.last_sliders = out.sliders;
 
         let rgn_key = pill_region_key(out.pill_rect, out.corner_radius, flush_top);
         if self.last_rgn_key != Some(rgn_key) {
@@ -289,6 +302,7 @@ impl AppController {
 
     fn apply_config(&mut self, cfg: AppConfig, warn: Option<String>) {
         self.prayer_svc.update_config(cfg.prayer.clone());
+        self.weather_svc.update_location(cfg.prayer.latitude, cfg.prayer.longitude);
         self.smtc_svc.update_ignored_apps(cfg.media.ignored_apps.clone());
         self.notif_svc.update_ignored_apps(cfg.notifications.ignored_apps.clone());
 
@@ -321,29 +335,74 @@ impl AppController {
         self.render_now();
     }
 
+    fn apply_slider_at(&mut self, kind: SliderKind, rect: D2D_RECT_F, x: f32, force: bool) {
+        let w = (rect.right - rect.left).max(1.0);
+        let pct = (((x - rect.left) / w).clamp(0.0, 1.0) * 100.0).round() as u8;
+        match kind {
+            SliderKind::Volume => {
+                self.state.controls.volume_pct = pct;
+                self.state.controls.muted = pct == 0;
+                self.controls_svc.send(ControlCommand::SetVolume(pct));
+            }
+            SliderKind::Brightness => {
+                self.state.controls.brightness_pct = Some(pct);
+                if force || self.last_brightness_sent.elapsed().as_millis() >= 120 {
+                    self.last_brightness_sent = Instant::now();
+                    self.controls_svc.send(ControlCommand::SetBrightness(pct));
+                }
+            }
+        }
+        self.render_now();
+    }
+
     fn dispatch_action(&mut self, action: UiAction) {
         match action {
             UiAction::ToggleExpand => {
                 self.state.toggle_expand();
                 if self.state.expanded {
+                    if self.state.active_tab == ExpandedTab::Controls {
+                        self.controls_svc.send(ControlCommand::Refresh);
+                    }
                     unsafe {
                         let _ = SetForegroundWindow(self.hwnd);
                     }
                 }
             }
-            UiAction::Collapse => self.state.collapse(),
+            UiAction::Collapse => {
+                if self.leave_timer_armed {
+                    unsafe {
+                        let _ = KillTimer(self.hwnd, TIMER_LEAVE_COLLAPSE);
+                    }
+                    self.leave_timer_armed = false;
+                }
+                self.state.collapse();
+            }
             UiAction::SwitchTab(tab) => {
-                self.state.active_tab = tab;
-                self.state.expanded = true;
+                self.state.switch_tab(tab);
+                if tab == ExpandedTab::Controls {
+                    self.controls_svc.send(ControlCommand::Refresh);
+                }
             }
             UiAction::SwapSplitFocus => {
-                self.state.active_tab = ExpandedTab::Prayer;
-                self.state.expanded = true;
+                self.state.switch_tab(ExpandedTab::Prayer);
                 self.state.focused_control_index = Some(1);
             }
             UiAction::MediaPlayPause => self.smtc_svc.send(MediaCommand::PlayPause),
             UiAction::MediaPrev => self.smtc_svc.send(MediaCommand::Previous),
             UiAction::MediaNext => self.smtc_svc.send(MediaCommand::Next),
+            UiAction::CalendarPrevMonth => self.state.step_calendar_month(-1),
+            UiAction::CalendarNextMonth => self.state.step_calendar_month(1),
+            UiAction::RefreshWeather => self.weather_svc.refresh_now(),
+            UiAction::ControlToggleDarkMode => self.controls_svc.send(ControlCommand::ToggleDarkMode),
+            UiAction::ControlToggleMute => self.controls_svc.send(ControlCommand::ToggleMute),
+            UiAction::ControlOpenWifi => self.controls_svc.send(ControlCommand::OpenWifi),
+            UiAction::ControlOpenBluetooth => self.controls_svc.send(ControlCommand::OpenBluetooth),
+            UiAction::ControlOpenNightLight => self.controls_svc.send(ControlCommand::OpenNightLight),
+            UiAction::ControlOpenPower => self.controls_svc.send(ControlCommand::OpenPower),
+            UiAction::ControlLockScreen => {
+                self.state.collapse();
+                self.controls_svc.send(ControlCommand::LockScreen);
+            }
             UiAction::DismissPrayerAlert => self.state.dismiss_prayer_alert(),
             UiAction::DismissNotification(id) => {
                 self.state.dismiss_toast();
@@ -448,6 +507,14 @@ impl AppController {
                     });
                     dirty = true;
                 }
+                AppEvent::WeatherUpdated(weather) => {
+                    self.state.weather = weather;
+                    dirty = true;
+                }
+                AppEvent::ControlsUpdated(controls) => {
+                    self.state.controls = controls;
+                    dirty = true;
+                }
                 AppEvent::NotificationAccessChanged(access) => {
                     self.state.notification_access = access;
                     dirty = true;
@@ -503,6 +570,8 @@ pub fn run_app(
     app_rx: Receiver<AppEvent>,
     lyrics_svc: LyricsService,
     prayer_svc: PrayerService,
+    weather_svc: WeatherService,
+    controls_svc: ControlsService,
     smtc_svc: SmtcService,
     notif_svc: NotificationService,
 ) -> isize {
@@ -564,6 +633,8 @@ pub fn run_app(
         app_rx,
         lyrics_svc,
         prayer_svc,
+        weather_svc,
+        controls_svc,
         smtc_svc,
         notif_svc,
         last_pill_rect: D2D_RECT_F::default(),
@@ -571,10 +642,14 @@ pub fn run_app(
         last_rgn_key: None,
         last_window_y: y,
         last_hits: Vec::new(),
+        last_sliders: Vec::new(),
+        dragging_slider: None,
+        last_brightness_sent: Instant::now(),
         last_frame_at: Instant::now(),
         anim_timer_running: false,
         hover_tracking: false,
         hover_timer_armed: false,
+        leave_timer_armed: false,
         window_shown: false,
         last_clock_min: 99,
     });
@@ -692,9 +767,18 @@ unsafe extern "system" fn island_wnd_proc(
             return LRESULT(1);
         }
         WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
             APP_CTX.with(|cell| {
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(ctrl) = b.as_mut() {
+                        if let Some((kind, rect)) = ctrl.dragging_slider {
+                            ctrl.apply_slider_at(kind, rect, x, false);
+                            return;
+                        }
+                        if ctrl.leave_timer_armed {
+                            let _ = KillTimer(hwnd, TIMER_LEAVE_COLLAPSE);
+                            ctrl.leave_timer_armed = false;
+                        }
                         if !ctrl.hover_tracking {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -733,7 +817,12 @@ unsafe extern "system" fn island_wnd_proc(
                             let _ = KillTimer(hwnd, TIMER_HOVER);
                             ctrl.hover_timer_armed = false;
                         }
-                        if ctrl.state.hover_active {
+                        if ctrl.state.expanded && ctrl.dragging_slider.is_none() {
+                            if !ctrl.leave_timer_armed {
+                                ctrl.leave_timer_armed = true;
+                                SetTimer(hwnd, TIMER_LEAVE_COLLAPSE, 280, None);
+                            }
+                        } else if ctrl.state.hover_active {
                             ctrl.state.hover_active = false;
                             let now_dt = Local::now().naive_local();
                             ctrl.state.sync_targets(now_dt, Instant::now());
@@ -747,6 +836,26 @@ unsafe extern "system" fn island_wnd_proc(
         WM_LBUTTONDOWN => {
             let x = (lparam.0 & 0xFFFF) as i16 as f32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
+            let slider = APP_CTX.with(|cell| {
+                let Ok(b) = cell.try_borrow() else { return None };
+                let ctrl = b.as_ref()?;
+                ctrl.last_sliders
+                    .iter()
+                    .find(|s| point_in_rect(x, y, s.rect))
+                    .map(|s| (s.kind, s.rect))
+            });
+            if let Some((kind, rect)) = slider {
+                SetCapture(hwnd);
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            ctrl.dragging_slider = Some((kind, rect));
+                            ctrl.apply_slider_at(kind, rect, x, true);
+                        }
+                    }
+                });
+                return LRESULT(0);
+            }
             let action = APP_CTX.with(|cell| {
                 let Ok(b) = cell.try_borrow() else {
                     return None;
@@ -761,7 +870,26 @@ unsafe extern "system" fn island_wnd_proc(
                 APP_CTX.with(|cell| {
                     if let Ok(mut b) = cell.try_borrow_mut() {
                         if let Some(ctrl) = b.as_mut() {
+                            ctrl.state.focused_control_index = None;
                             ctrl.dispatch_action(act);
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xFFFF) as i16 as f32;
+            let released = APP_CTX.with(|cell| {
+                let Ok(mut b) = cell.try_borrow_mut() else { return None };
+                b.as_mut()?.dragging_slider.take()
+            });
+            if let Some((kind, rect)) = released {
+                let _ = ReleaseCapture();
+                APP_CTX.with(|cell| {
+                    if let Ok(mut b) = cell.try_borrow_mut() {
+                        if let Some(ctrl) = b.as_mut() {
+                            ctrl.apply_slider_at(kind, rect, x, true);
                         }
                     }
                 });
@@ -875,6 +1003,17 @@ unsafe extern "system" fn island_wnd_proc(
                                 let now_dt = Local::now().naive_local();
                                 ctrl.state.sync_targets(now_dt, Instant::now());
                                 ctrl.render_now();
+                            }
+                        } else if id == TIMER_LEAVE_COLLAPSE {
+                            let _ = KillTimer(hwnd, TIMER_LEAVE_COLLAPSE);
+                            ctrl.leave_timer_armed = false;
+                            if ctrl.state.expanded && ctrl.dragging_slider.is_none() {
+                                let mut pt = POINT::default();
+                                let _ = GetCursorPos(&mut pt);
+                                let _ = ScreenToClient(hwnd, &mut pt);
+                                if !point_in_rect(pt.x as f32, pt.y as f32, ctrl.last_pill_rect) {
+                                    ctrl.dispatch_action(UiAction::Collapse);
+                                }
                             }
                         }
                     }

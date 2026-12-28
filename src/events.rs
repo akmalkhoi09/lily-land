@@ -1,7 +1,9 @@
 use crate::config::AppConfig;
+use crate::services::controls::ControlsSnapshot;
 use crate::services::lyrics::LyricsState;
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::{DailyPrayerSchedule, PrayerSource};
+use crate::services::weather::WeatherState;
 use chrono::NaiveDateTime;
 use std::time::Instant;
 
@@ -84,6 +86,8 @@ pub enum AppEvent {
         name: crate::services::prayer::PrayerName,
         time: chrono::NaiveTime,
     },
+    WeatherUpdated(WeatherState),
+    ControlsUpdated(ControlsSnapshot),
     NotificationAccessChanged(NotificationAccessState),
     NotificationReceived(NotificationItem),
     FullscreenChanged(bool),
@@ -109,22 +113,30 @@ pub enum NotificationCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpandedTab {
     Music,
+    Calendar,
     Prayer,
+    Weather,
     Notifications,
+    Controls,
 }
 
 impl ExpandedTab {
-    pub const ALL: [ExpandedTab; 3] = [
-        ExpandedTab::Music,
+    pub const BASE_TABS: [ExpandedTab; 5] = [
+        ExpandedTab::Calendar,
         ExpandedTab::Prayer,
+        ExpandedTab::Weather,
         ExpandedTab::Notifications,
+        ExpandedTab::Controls,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             ExpandedTab::Music => "Musik",
+            ExpandedTab::Calendar => "Kalender",
             ExpandedTab::Prayer => "Sholat",
+            ExpandedTab::Weather => "Cuaca",
             ExpandedTab::Notifications => "Notif",
+            ExpandedTab::Controls => "Kontrol",
         }
     }
 }
@@ -138,6 +150,16 @@ pub enum UiAction {
     MediaPlayPause,
     MediaPrev,
     MediaNext,
+    CalendarPrevMonth,
+    CalendarNextMonth,
+    RefreshWeather,
+    ControlToggleDarkMode,
+    ControlToggleMute,
+    ControlOpenWifi,
+    ControlOpenBluetooth,
+    ControlOpenNightLight,
+    ControlOpenPower,
+    ControlLockScreen,
     DismissPrayerAlert,
     DismissNotification(u32),
     ClickNotification { id: u32, app_id: String, app_name: String },
