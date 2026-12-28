@@ -97,6 +97,11 @@ pub enum AppEvent {
     NotificationReceived(NotificationItem),
     FullscreenChanged(bool),
     SlimContextChanged(bool),
+    DockAppsUpdated {
+        apps: Vec<crate::services::dock::RunningApp>,
+        foreground_exe: Option<String>,
+    },
+    RestoreWindowsTaskbar,
     ToggleIslandExpand,
     RefreshNotificationAccess,
     RefreshWeather,

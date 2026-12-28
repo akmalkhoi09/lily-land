@@ -14,6 +14,7 @@ pub const WM_TRAYICON: u32 = WM_APP + 10;
 pub const CMD_TOGGLE_EXPAND: usize = 1001;
 pub const CMD_OPEN_SETTINGS: usize = 1002;
 pub const CMD_RELOAD_CONFIG: usize = 1003;
+pub const CMD_RESTORE_TASKBAR: usize = 1005;
 pub const CMD_QUIT: usize = 1004;
 
 pub struct TrayIcon {
@@ -52,11 +53,13 @@ impl TrayIcon {
             let expand = wide("Perluas Island (Win+Alt+I)");
             let settings = wide("Buka Dashboard...");
             let reload = wide("Reload Konfigurasi");
+            let restore_tb = wide("Kembalikan Taskbar Windows");
             let quit = wide("Keluar");
 
             let _ = AppendMenuW(menu, MF_STRING, CMD_TOGGLE_EXPAND, PCWSTR(expand.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_SETTINGS, PCWSTR(settings.as_ptr()));
             let _ = AppendMenuW(menu, MF_STRING, CMD_RELOAD_CONFIG, PCWSTR(reload.as_ptr()));
+            let _ = AppendMenuW(menu, MF_STRING, CMD_RESTORE_TASKBAR, PCWSTR(restore_tb.as_ptr()));
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_QUIT, PCWSTR(quit.as_ptr()));
 

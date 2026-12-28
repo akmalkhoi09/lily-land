@@ -1,3 +1,4 @@
+pub mod dock;
 pub mod spring;
 
 use crate::config::AppConfig;

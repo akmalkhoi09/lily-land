@@ -98,6 +98,7 @@ const QUICK_CITIES: [QuickCity; 8] = [
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DashPage {
     DynamicIsland,
+    Dock,
     MusicLyrics,
     Prayer,
     Notifications,
@@ -105,8 +106,9 @@ pub enum DashPage {
 }
 
 impl DashPage {
-    const ALL: [DashPage; 5] = [
+    const ALL: [DashPage; 6] = [
         DashPage::DynamicIsland,
+        DashPage::Dock,
         DashPage::MusicLyrics,
         DashPage::Prayer,
         DashPage::Notifications,
@@ -116,6 +118,7 @@ impl DashPage {
     fn label(self) -> &'static str {
         match self {
             DashPage::DynamicIsland => "Dynamic Island",
+            DashPage::Dock => "Dock",
             DashPage::MusicLyrics => "Musik & Lirik",
             DashPage::Prayer => "Sholat & Cuaca",
             DashPage::Notifications => "Notifikasi",
@@ -148,6 +151,12 @@ enum DashAction {
     ToggleIslandExpand,
     SetStyle(IslandStyle),
     ToggleIslandEnabled,
+    ToggleDockEnabled,
+    ToggleDockHideTaskbar,
+    ToggleDockAutoHide,
+    ToggleDockMagnify,
+    RemovePinnedApp(usize),
+    RestoreWindowsTaskbar,
     ToggleLyricsEnabled,
     ToggleStandbyDate,
     ToggleHideFullscreen,
@@ -711,6 +720,36 @@ impl DashboardState {
                 self.snapshot.config.island.enabled = !self.snapshot.config.island.enabled;
                 self.persist_config(None);
             }
+            DashAction::ToggleDockEnabled => {
+                self.snapshot.config.dock.enabled = !self.snapshot.config.dock.enabled;
+                self.persist_config(None);
+            }
+            DashAction::ToggleDockHideTaskbar => {
+                self.snapshot.config.dock.hide_windows_taskbar =
+                    !self.snapshot.config.dock.hide_windows_taskbar;
+                self.persist_config(None);
+            }
+            DashAction::ToggleDockAutoHide => {
+                self.snapshot.config.dock.auto_hide_on_maximized =
+                    !self.snapshot.config.dock.auto_hide_on_maximized;
+                self.persist_config(None);
+            }
+            DashAction::ToggleDockMagnify => {
+                self.snapshot.config.dock.magnify_on_hover =
+                    !self.snapshot.config.dock.magnify_on_hover;
+                self.persist_config(None);
+            }
+            DashAction::RemovePinnedApp(idx) => {
+                if idx < self.snapshot.config.dock.pinned_apps.len() {
+                    self.snapshot.config.dock.pinned_apps.remove(idx);
+                    self.persist_config(Some("Aplikasi dilepas dari Dock."));
+                }
+            }
+            DashAction::RestoreWindowsTaskbar => {
+                self.snapshot.config.dock.hide_windows_taskbar = false;
+                let _ = self.app_tx.send(AppEvent::RestoreWindowsTaskbar);
+                self.persist_config(Some("Taskbar Windows dikembalikan."));
+            }
             DashAction::ToggleLyricsEnabled => {
                 self.snapshot.config.media.lyrics_enabled =
                     !self.snapshot.config.media.lyrics_enabled;
@@ -995,6 +1034,7 @@ impl DashboardState {
 
             let end_y = match self.page {
                 DashPage::DynamicIsland => self.draw_page_island(&rt, &brush, content_x, start_y, content_w),
+                DashPage::Dock => self.draw_page_dock(&rt, &brush, content_x, start_y, content_w),
                 DashPage::MusicLyrics => self.draw_page_music(&rt, &brush, content_x, start_y, content_w),
                 DashPage::Prayer => self.draw_page_prayer(&rt, &brush, content_x, start_y, content_w),
                 DashPage::Notifications => self.draw_page_notifications(&rt, &brush, content_x, start_y, content_w),
@@ -1245,6 +1285,68 @@ impl DashboardState {
         let fm_actions: Vec<(&str, DashAction)> = fm_opts.iter().map(|(v, lbl)| (*lbl, DashAction::SetFocusMinutes(*v))).collect();
         self.draw_segmented_row(rt, brush, x, y + 150.0, w, 50.0, "Durasi Fokus", "Timer Pomodoro default di tab Fokus Dynamic Island", &fm_actions, active_fm);
         y += bot_h + 12.0;
+
+        self.draw_status_note(rt, brush, x, y, w)
+    }
+
+    unsafe fn draw_page_dock(&mut self, rt: &ID2D1RenderTarget, brush: &ID2D1SolidColorBrush, x: f32, mut y: f32, w: f32) -> f32 {
+        self.draw_heading(rt, brush, "Dock macOS", x, y, w);
+        y += 42.0;
+
+        let cfg = &self.snapshot.config.dock;
+        let rows = [
+            ("Aktifkan Dock macOS", "Tampilkan dock melayang di tepi bawah layar utama", cfg.enabled, DashAction::ToggleDockEnabled),
+            ("Sembunyikan Taskbar Windows", "Sembunyikan taskbar bawaan selama Dock aktif dan pulihkan saat keluar", cfg.hide_windows_taskbar, DashAction::ToggleDockHideTaskbar),
+            ("Sembunyi Otomatis saat Maximized", "Turunkan Dock saat jendela penuh; sentuh tepi bawah layar untuk memunculkan", cfg.auto_hide_on_maximized, DashAction::ToggleDockAutoHide),
+            ("Efek Membesar saat Hover", "Perbesar ikon secara halus saat kursor diarahkan ke Dock", cfg.magnify_on_hover, DashAction::ToggleDockMagnify),
+        ];
+        let row_h = 52.0;
+        let group_h = row_h * rows.len() as f32;
+        self.draw_card_box(rt, brush, x, y, w, group_h);
+        for (i, (title, sub, on, action)) in rows.into_iter().enumerate() {
+            let ry = y + i as f32 * row_h;
+            if i > 0 {
+                brush.SetColor(&color(DASH_BORDER, 1.0));
+                rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: ry }, D2D_POINT_2F { x: x + w - 16.0, y: ry }, brush, 1.0, None);
+            }
+            self.draw_toggle_row(rt, brush, x, ry, w, row_h, title, sub, on, action);
+        }
+        y += group_h + 14.0;
+
+        // Pinned apps list.
+        let pinned = self.snapshot.config.dock.pinned_apps.clone();
+        let pin_row_h = 42.0;
+        let pin_card_h = 44.0 + (pinned.len().max(1) as f32 * pin_row_h) + 28.0;
+        self.draw_card_box(rt, brush, x, y, w, pin_card_h);
+        self.draw_text(rt, "Aplikasi Ter-pin di Dock", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 16.0, bottom: y + 34.0 }, brush, DASH_INK);
+        let mut py = y + 40.0;
+        if pinned.is_empty() {
+            self.draw_text(rt, "Belum ada aplikasi ter-pin.", &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: py, right: x + w - 16.0, bottom: py + pin_row_h }, brush, DASH_INK_SECONDARY);
+            py += pin_row_h;
+        } else {
+            for (i, path) in pinned.iter().enumerate() {
+                if i > 0 {
+                    brush.SetColor(&color(DASH_BORDER, 1.0));
+                    rt.DrawLine(D2D_POINT_2F { x: x + 16.0, y: py }, D2D_POINT_2F { x: x + w - 16.0, y: py }, brush, 1.0, None);
+                }
+                let lbl = crate::services::dock::app_label_from_path(path);
+                let base = path.rsplit(['\\', '/']).next().unwrap_or(path);
+                self.draw_text(rt, &lbl, &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: py + 4.0, right: x + w - 110.0, bottom: py + 23.0 }, brush, DASH_INK);
+                self.draw_text(rt, base, &self.fmt_meta, D2D_RECT_F { left: x + 16.0, top: py + 22.0, right: x + w - 110.0, bottom: py + 38.0 }, brush, DASH_INK_SECONDARY);
+                self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + w - 92.0, top: py + 8.0, right: x + w - 16.0, bottom: py + 34.0 }, "Lepas", false, DashAction::RemovePinnedApp(i));
+                py += pin_row_h;
+            }
+        }
+        self.draw_text(rt, "Klik kanan ikon di Dock untuk menambah atau melepas pin.", &self.fmt_meta, D2D_RECT_F { left: x + 16.0, top: py + 2.0, right: x + w - 16.0, bottom: py + 22.0 }, brush, DASH_INK_SECONDARY);
+        y += pin_card_h + 14.0;
+
+        // Taskbar safety recovery card.
+        let rec_h = 84.0;
+        self.draw_card_box(rt, brush, x, y, w, rec_h);
+        self.draw_text(rt, "Pemulihan Taskbar Windows", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 14.0, right: x + w - 220.0, bottom: y + 36.0 }, brush, DASH_INK);
+        self.draw_text(rt, "Jika proses pernah ditutup paksa, jalankan lily-land.exe --restore-taskbar.", &self.fmt_row_sub_wrap, D2D_RECT_F { left: x + 16.0, top: y + 38.0, right: x + w - 220.0, bottom: y + 74.0 }, brush, DASH_INK_SECONDARY);
+        self.draw_button_pill(rt, brush, D2D_RECT_F { left: x + w - 208.0, top: y + 25.0, right: x + w - 16.0, bottom: y + 59.0 }, "Kembalikan Taskbar", true, DashAction::RestoreWindowsTaskbar);
+        y += rec_h + 12.0;
 
         self.draw_status_note(rt, brush, x, y, w)
     }
@@ -1726,6 +1828,12 @@ unsafe fn draw_nav_icon(rt: &ID2D1RenderTarget, page: DashPage, x: f32, cy: f32,
         DashPage::DynamicIsland => {
             rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 4.5, right: x + 15.0, bottom: cy + 4.5 }, radiusX: 4.5, radiusY: 4.5 }, brush, 1.5, None);
             rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 4.5, y: cy }, radiusX: 1.4, radiusY: 1.4 }, brush);
+        }
+        DashPage::Dock => {
+            rt.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: D2D_RECT_F { left: x, top: cy - 1.0, right: x + 15.0, bottom: cy + 5.5 }, radiusX: 3.0, radiusY: 3.0 }, brush, 1.4, None);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 4.0, y: cy + 2.2 }, radiusX: 1.3, radiusY: 1.3 }, brush);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 7.5, y: cy + 2.2 }, radiusX: 1.3, radiusY: 1.3 }, brush);
+            rt.FillEllipse(&D2D1_ELLIPSE { point: D2D_POINT_2F { x: x + 11.0, y: cy + 2.2 }, radiusX: 1.3, radiusY: 1.3 }, brush);
         }
         DashPage::MusicLyrics => {
             rt.DrawLine(D2D_POINT_2F { x: x + 5.0, y: cy + 3.0 }, D2D_POINT_2F { x: x + 5.0, y: cy - 5.5 }, brush, 1.5, None);

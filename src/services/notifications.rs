@@ -288,7 +288,7 @@ fn focus_app_window(app_id: &str, app_name: &str) {
         let clen = GetClassNameW(hwnd, &mut cls_buf);
         if clen > 0 {
             let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
-            if matches!(cls.as_str(), "LilyLandIsland" | "LilyLandDashboard") {
+            if matches!(cls.as_str(), "LilyLandIsland" | "LilyLandDashboard" | "LilyLandDock") {
                 return BOOL(1);
             }
         }

@@ -1,5 +1,6 @@
 pub mod calendar;
 pub mod controls;
+pub mod dock;
 pub mod fullscreen;
 pub mod lyrics;
 pub mod notifications;
@@ -64,7 +65,7 @@ pub(crate) fn atomic_write_file(path: &Path, bytes: &[u8]) -> std::io::Result<()
 }
 
 #[cfg(windows)]
-pub(crate) fn process_exe_basename(pid: u32) -> Option<String> {
+pub(crate) fn process_exe_full_path(pid: u32) -> Option<String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
@@ -87,10 +88,15 @@ pub(crate) fn process_exe_basename(pid: u32) -> Option<String> {
         )
         .is_ok();
         let _ = CloseHandle(handle);
-        if !ok {
+        if !ok || size == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..size as usize]);
-        Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
+        Some(String::from_utf16_lossy(&buf[..size as usize]))
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn process_exe_basename(pid: u32) -> Option<String> {
+    let full = process_exe_full_path(pid)?;
+    Some(full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string())
 }

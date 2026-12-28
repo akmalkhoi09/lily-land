@@ -8,6 +8,7 @@ mod ui;
 
 use config::{cache_dir, config_path, spawn_config_watcher, AppConfig};
 use services::controls::ControlsService;
+use services::dock::{restore_windows_taskbar, DockService};
 use services::lyrics::LyricsService;
 use services::notifications::NotificationService;
 use services::prayer::PrayerService;
@@ -63,6 +64,11 @@ fn notify_existing_instance() {
 }
 
 fn main() {
+    if std::env::args().any(|a| a == "--restore-taskbar") {
+        restore_windows_taskbar();
+        return;
+    }
+
     #[cfg(windows)]
     let _instance = match acquire_single_instance() {
         Some(guard) => guard,
@@ -72,9 +78,23 @@ fn main() {
         }
     };
 
+    // Always restore Windows taskbar on unexpected panic.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_windows_taskbar();
+        prev_hook(info);
+    }));
+
     let minimized = std::env::args().any(|a| a == "--minimized");
     let cfg_path = config_path();
-    let (cfg, warn) = AppConfig::load_or_create(&cfg_path);
+    let (mut cfg, warn) = AppConfig::load_or_create(&cfg_path);
+    if cfg.dock.pinned_apps.is_empty() {
+        let seeded = services::dock::default_pinned_apps();
+        if !seeded.is_empty() {
+            cfg.dock.pinned_apps = seeded;
+            let _ = cfg.save(&cfg_path);
+        }
+    }
     let cache_root = cache_dir();
 
     let (app_tx, app_rx) = mpsc::channel();
@@ -95,6 +115,7 @@ fn main() {
     );
     let notif_svc =
         NotificationService::spawn(cfg.notifications.ignored_apps.clone(), app_tx.clone());
+    let dock_svc = DockService::spawn(app_tx.clone());
 
     ui::run_app(
         cfg,
@@ -108,5 +129,6 @@ fn main() {
         controls_svc,
         smtc_svc,
         notif_svc,
+        dock_svc,
     );
 }

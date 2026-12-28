@@ -1,5 +1,6 @@
 pub mod dashboard;
 pub mod dcomp;
+pub mod dock;
 pub mod renderer;
 pub mod tray;
 
@@ -7,6 +8,7 @@ use crate::config::{config_path, AppConfig, IslandStyle};
 use crate::events::{AppEvent, ExpandedTab, MediaCommand, NotificationCommand, UiAction};
 use crate::services::calendar::tasks_path;
 use crate::services::controls::{ControlCommand, ControlsService};
+use crate::services::dock::{DockService, TaskbarGuard};
 use crate::services::lyrics::{LyricsRequest, LyricsService, LyricsState};
 use crate::services::notifications::NotificationService;
 use crate::services::prayer::PrayerService;
@@ -19,7 +21,10 @@ use renderer::{HitRegion, IslandRenderer, SliderKind, SliderTrack};
 use std::cell::RefCell;
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Instant;
-use tray::{TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RELOAD_CONFIG, CMD_TOGGLE_EXPAND, WM_TRAYICON};
+use tray::{
+    TrayIcon, CMD_OPEN_SETTINGS, CMD_QUIT, CMD_RELOAD_CONFIG, CMD_RESTORE_TASKBAR,
+    CMD_TOGGLE_EXPAND, WM_TRAYICON,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
@@ -43,9 +48,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, HTCLIENT, HTTRANSPARENT,
     HWND_TOPMOST, IDC_ARROW, IDC_HAND, MSG, SM_CXSCREEN, SPI_GETCLIENTAREAANIMATION,
     SWP_NOACTIVATE, SW_HIDE, SW_SHOWNA, WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR,
-    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_RBUTTONUP, WM_SETCURSOR,
-    WM_SETTINGCHANGE, WM_TIMER, WA_INACTIVE, WNDCLASSW, WS_EX_NOACTIVATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_QUERYENDSESSION, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WA_INACTIVE, WNDCLASSW, WS_EX_NOACTIVATE,
     WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
@@ -72,6 +77,8 @@ pub struct AppController {
     controls_svc: ControlsService,
     smtc_svc: SmtcService,
     notif_svc: NotificationService,
+    _dock_svc: DockService,
+    taskbar_guard: TaskbarGuard,
 
     last_pill_rect: D2D_RECT_F,
     last_pill_radius: f32,
@@ -426,6 +433,13 @@ impl AppController {
         self.state.config = cfg;
         self.os_transparency = os_transparency_enabled();
         self.os_reduced_motion = os_reduced_motion();
+        let want_hide_tb = self.state.config.dock.enabled && self.state.config.dock.hide_windows_taskbar;
+        self.taskbar_guard.sync(want_hide_tb);
+        dock::update_config(
+            self.state.config.clone(),
+            self.os_transparency,
+            self.os_reduced_motion,
+        );
         if disabled {
             self.state.collapse();
             if self.hover_timer_armed {
@@ -715,11 +729,25 @@ impl AppController {
                     if fs {
                         self.state.collapse();
                     }
+                    dock::update_fullscreen(fs);
                     dirty = true;
                 }
                 AppEvent::SlimContextChanged(slim) => {
                     self.state.slim_context = slim;
+                    dock::update_slim_context(slim);
                     dirty = true;
+                }
+                AppEvent::DockAppsUpdated {
+                    apps,
+                    foreground_exe,
+                } => {
+                    dock::update_apps(apps, foreground_exe);
+                }
+                AppEvent::RestoreWindowsTaskbar => {
+                    self.taskbar_guard.restore();
+                    self.state.config.dock.hide_windows_taskbar = false;
+                    let _ = self.state.config.save(&config_path());
+                    self.push_dashboard_snapshot();
                 }
                 AppEvent::ToggleIslandExpand => {
                     self.dispatch_action(UiAction::ToggleExpand);
@@ -769,6 +797,7 @@ impl AppController {
                 dirty = true;
             }
         }
+        dock::poll_edge_reveal();
         if self.state.sync_targets(now_dt, now) {
             dirty = true;
         }
@@ -793,6 +822,7 @@ pub fn run_app(
     controls_svc: ControlsService,
     smtc_svc: SmtcService,
     notif_svc: NotificationService,
+    dock_svc: DockService,
 ) -> isize {
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     let class_name = wide("LilyLandIsland");
@@ -857,6 +887,12 @@ pub fn run_app(
     let tray = TrayIcon::new(hwnd);
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(PCWSTR(wide("TaskbarCreated").as_ptr())) };
 
+    let os_transp = os_transparency_enabled();
+    let os_red_motion = os_reduced_motion();
+    let mut taskbar_guard = TaskbarGuard::new();
+    taskbar_guard.sync(config.dock.enabled && config.dock.hide_windows_taskbar);
+    let _ = dock::init_dock(config.clone(), os_transp, os_red_motion, app_tx.clone());
+
     let state = IslandState::new(config);
     let ctrl = Box::new(AppController {
         hwnd,
@@ -873,6 +909,8 @@ pub fn run_app(
         controls_svc,
         smtc_svc,
         notif_svc,
+        _dock_svc: dock_svc,
+        taskbar_guard,
         last_pill_rect: D2D_RECT_F::default(),
         last_pill_radius: 15.0,
         last_side_rect: None,
@@ -890,8 +928,8 @@ pub fn run_app(
         leave_timer_armed: false,
         outside_safe_ticks: 0,
         window_shown: false,
-        os_transparency: os_transparency_enabled(),
-        os_reduced_motion: os_reduced_motion(),
+        os_transparency: os_transp,
+        os_reduced_motion: os_red_motion,
         taskbar_created_msg,
         last_date: Local::now().date_naive(),
         last_clock_min: 99,
@@ -937,6 +975,7 @@ pub fn run_app(
         let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
     }
 
+    dock::shutdown_dock();
     APP_CTX.with(|cell| {
         cell.borrow_mut().take();
     });
@@ -951,7 +990,16 @@ fn handle_menu_cmd(ctrl: &mut AppController, cmd: usize) {
             let (cfg, _warn) = AppConfig::load_or_create(&config_path());
             ctrl.apply_config(cfg, true);
         }
-        CMD_QUIT => unsafe { PostQuitMessage(0) },
+        CMD_RESTORE_TASKBAR => {
+            ctrl.taskbar_guard.restore();
+            ctrl.state.config.dock.hide_windows_taskbar = false;
+            let _ = ctrl.state.config.save(&config_path());
+            ctrl.push_dashboard_snapshot();
+        }
+        CMD_QUIT => {
+            ctrl.taskbar_guard.restore();
+            unsafe { PostQuitMessage(0) };
+        }
         _ => {}
     }
 }
@@ -1453,13 +1501,36 @@ unsafe extern "system" fn island_wnd_proc(
                     if let Some(ctrl) = b.as_mut() {
                         ctrl.os_transparency = os_transparency_enabled();
                         ctrl.os_reduced_motion = os_reduced_motion();
+                        dock::update_config(
+                            ctrl.state.config.clone(),
+                            ctrl.os_transparency,
+                            ctrl.os_reduced_motion,
+                        );
                         ctrl.render_now();
                     }
                 }
             });
             return LRESULT(0);
         }
+        WM_QUERYENDSESSION | WM_ENDSESSION => {
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        ctrl.taskbar_guard.restore();
+                    }
+                }
+            });
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
         WM_DESTROY => {
+            APP_CTX.with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut() {
+                    if let Some(ctrl) = b.as_mut() {
+                        ctrl.taskbar_guard.restore();
+                    }
+                }
+            });
+            dock::shutdown_dock();
             PostQuitMessage(0);
             return LRESULT(0);
         }
@@ -1469,6 +1540,7 @@ unsafe extern "system" fn island_wnd_proc(
                     if let Some(ctrl) = b.as_ref() {
                         if ctrl.taskbar_created_msg != 0 && other == ctrl.taskbar_created_msg {
                             ctrl.tray.re_add();
+                            ctrl.taskbar_guard.reapply_if_hidden();
                         }
                     }
                 }

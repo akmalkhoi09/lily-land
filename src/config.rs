@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime};
 #[serde(default)]
 pub struct AppConfig {
     pub island: IslandConfig,
+    pub dock: DockConfig,
     pub media: MediaConfig,
     pub prayer: PrayerConfig,
     pub notifications: NotificationConfig,
@@ -19,10 +20,33 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             island: IslandConfig::default(),
+            dock: DockConfig::default(),
             media: MediaConfig::default(),
             prayer: PrayerConfig::default(),
             notifications: NotificationConfig::default(),
             general: GeneralConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct DockConfig {
+    pub enabled: bool,
+    pub hide_windows_taskbar: bool,
+    pub auto_hide_on_maximized: bool,
+    pub magnify_on_hover: bool,
+    pub pinned_apps: Vec<String>,
+}
+
+impl Default for DockConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hide_windows_taskbar: true,
+            auto_hide_on_maximized: true,
+            magnify_on_hover: true,
+            pinned_apps: Vec::new(),
         }
     }
 }
@@ -404,6 +428,32 @@ mod tests {
         let (loaded, warn) = AppConfig::load_or_create(&rt_path);
         assert!(warn.is_none());
         assert!(!loaded.island.glass_effect);
+        let _ = fs::remove_dir_all(rt_path.parent().unwrap());
+    }
+
+    #[test]
+    fn dock_config_defaults_and_round_trips() {
+        let partial_path = temp_config_path("dock-partial");
+        fs::create_dir_all(partial_path.parent().unwrap()).unwrap();
+        fs::write(&partial_path, "[island]\nenabled = true\n").unwrap();
+        let (loaded, warn) = AppConfig::load_or_create(&partial_path);
+        assert!(warn.is_none());
+        assert!(loaded.dock.enabled);
+        assert!(loaded.dock.hide_windows_taskbar);
+        assert!(loaded.dock.auto_hide_on_maximized);
+        assert!(loaded.dock.magnify_on_hover);
+        assert!(loaded.dock.pinned_apps.is_empty());
+        let _ = fs::remove_dir_all(partial_path.parent().unwrap());
+
+        let rt_path = temp_config_path("dock-rt");
+        let mut cfg = AppConfig::default();
+        cfg.dock.hide_windows_taskbar = false;
+        cfg.dock.magnify_on_hover = false;
+        cfg.dock.pinned_apps = vec!["C:\\Windows\\explorer.exe".to_string()];
+        cfg.save(&rt_path).expect("save should succeed");
+        let (loaded, warn) = AppConfig::load_or_create(&rt_path);
+        assert!(warn.is_none());
+        assert_eq!(loaded.dock, cfg.dock);
         let _ = fs::remove_dir_all(rt_path.parent().unwrap());
     }
 

@@ -61,6 +61,7 @@ fn is_shell_or_self(cls: &str) -> bool {
             | "Shell_SecondaryTrayWnd"
             | "LilyLandIsland"
             | "LilyLandDashboard"
+            | "LilyLandDock"
     )
 }
 
