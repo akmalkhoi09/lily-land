@@ -18,7 +18,15 @@ $ErrorActionPreference = "Stop"
 
 try {
     if ([string]::IsNullOrWhiteSpace($ExternalLocation)) {
-        $ExternalLocation = (Resolve-Path "$PSScriptRoot\..\target\release").Path
+        $parentDir = Split-Path -Parent $PSScriptRoot
+        $devReleaseDir = Join-Path $parentDir "target\release"
+        if (Test-Path (Join-Path $parentDir "lily-land.exe")) {
+            $ExternalLocation = (Resolve-Path $parentDir).Path
+        } elseif (Test-Path (Join-Path $devReleaseDir "lily-land.exe")) {
+            $ExternalLocation = (Resolve-Path $devReleaseDir).Path
+        } else {
+            $ExternalLocation = $parentDir
+        }
     }
 
     $exePath = Join-Path $ExternalLocation "lily-land.exe"

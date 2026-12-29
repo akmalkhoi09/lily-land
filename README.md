@@ -28,10 +28,19 @@ Dynamic Island dan Floating Dock bergaya macOS native untuk Windows 11, ditulis 
 - **Dashboard Pengaturan**
   - Jendela pengaturan native Direct2D mengikuti spesifikasi [DESIGN.md](DESIGN.md) (Clearday).
 
-## Kebutuhan Sistem
+## Cara Install (Windows 11)
+
+Unduh versi terbaru dari [GitHub Releases](https://github.com/akmalkhoi09/lily-land/releases/latest):
+
+- **Installer (direkomendasikan):** unduh `Lily-Land-Setup-v*.exe`, jalankan, lalu ikuti wizard sampai selesai. Tidak memerlukan hak administrator atau VC++ Redistributable.
+- **Portable:** unduh `Lily-Land-Portable-v*-win64.zip`, ekstrak ke folder pilihan, lalu jalankan `lily-land.exe`.
+
+> Catatan: jika Windows SmartScreen muncul karena aplikasi belum ditandatangani sertifikat komersial, klik **More info** lalu **Run anyway**.
+
+## Kebutuhan Sistem (Build dari Source)
 
 - Windows 11 (x64)
-- Rust toolchain (`cargo`) dan Visual Studio Build Tools (MSVC) untuk build dari source
+- Rust toolchain (`cargo`) dan Visual Studio Build Tools (MSVC)
 
 ## Cara Build & Jalankan
 
@@ -39,6 +48,17 @@ Dynamic Island dan Floating Dock bergaya macOS native untuk Windows 11, ditulis 
 cargo build --release
 .\target\release\lily-land.exe
 ```
+
+## Cara Membuat Release Baru di GitHub
+
+Workflow [release.yml](.github/workflows/release.yml) otomatis menjalankan unit test, build binary static CRT, membuat installer Inno Setup `.exe`, arsip portable `.zip`, dan `SHA256SUMS.txt` saat tag `v*` di-push:
+
+```powershell
+git tag v0.1.0
+git push origin v0.1.0
+```
+
+Bisa juga dipicu manual lewat tab **Actions > Release > Run workflow** di GitHub.
 
 ### Flag CLI
 

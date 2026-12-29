@@ -1,0 +1,105 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag versi release (contoh: v0.1.0)'
+        required: true
+        default: 'v0.1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Setup MSVC build environment
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Run unit tests
+        run: cargo test -- --test-threads=1
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $ver = $tag.TrimStart('v')
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $iscc = (Get-Command iscc -ErrorAction SilentlyContinue).Source
+          if (-not $iscc) {
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler (ISCC.exe) tidak ditemukan di runner."
+          }
+          & $iscc "/DAppVersion=${{ steps.meta.outputs.ver }}" "packaging\installer.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC gagal dengan exit code $LASTEXITCODE"
+          }
+
+      - name: Build portable ZIP
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "lily-land-portable"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage\packaging\assets" | Out-Null
+          Copy-Item "target\release\lily-land.exe" "$stage\"
+          Copy-Item "README.md" "$stage\"
+          Copy-Item "packaging\AppxManifest.xml" "$stage\packaging\"
+          Copy-Item "packaging\Daftar-Notifikasi.cmd" "$stage\packaging\"
+          Copy-Item "packaging\register-sparse-package.ps1" "$stage\packaging\"
+          Copy-Item "packaging\assets\StoreLogo.png" "$stage\packaging\assets\"
+          Copy-Item "packaging\assets\Square44x44Logo.png" "$stage\packaging\assets\"
+          Copy-Item "packaging\assets\Square150x150Logo.png" "$stage\packaging\assets\"
+          Copy-Item "packaging\assets\lily-land.ico" "$stage\packaging\assets\"
+          $zipPath = "dist\Lily-Land-Portable-v${{ steps.meta.outputs.ver }}-win64.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -Force
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = Get-ChildItem -Path "dist" -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          $lines | Set-Content -Path "dist\SHA256SUMS.txt" -Encoding ASCII
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: Lily-Land ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          body: |
+            ## Cara Install (Windows 11 x64)
+
+            1. Unduh **`Lily-Land-Setup-v${{ steps.meta.outputs.ver }}.exe`** (direkomendasikan) atau **`Lily-Land-Portable-v${{ steps.meta.outputs.ver }}-win64.zip`** jika ingin tanpa instalasi.
+            2. Jika Windows SmartScreen muncul (karena binary belum ditandatangani sertifikat komersial), klik **More info** lalu **Run anyway**.
+            3. Ikuti wizard sampai selesai. Tidak perlu menginstall VC++ Redistributable atau hak administrator.
+
+            Untuk mengaktifkan notifikasi Windows (opsional), jalankan menu **Daftar Notifikasi Windows** di Start Menu (atau `packaging\Daftar-Notifikasi.cmd`).
+          files: |
+            dist/Lily-Land-Setup-v${{ steps.meta.outputs.ver }}.exe
+            dist/Lily-Land-Portable-v${{ steps.meta.outputs.ver }}-win64.zip
+            dist/SHA256SUMS.txt
