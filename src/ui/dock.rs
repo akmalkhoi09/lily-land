@@ -15,7 +15,7 @@ use crate::services::dock::{
     launch_app, restore_windows_taskbar, AppWindow, RunningApp,
 };
 use crate::state::dock::{
-    status_pill_width, DockItem, DockItemLayout, DockState, DOCK_WIN_HEIGHT,
+    status_pill_width, DockItem, DockItemLayout, DockState, DOCK_WIN_HEIGHT, START_MENU_KEY,
 };
 use chrono::{Datelike, Local};
 use std::cell::RefCell;
@@ -1333,6 +1333,44 @@ unsafe fn draw_macos_builtin_icon(
     let cy = (rect.top + rect.bottom) * 0.5;
 
     match base {
+        START_MENU_KEY => {
+            // macOS-style dark slate squircle containing the 4 Windows 11 Start tiles.
+            let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
+            brush.SetColor(&color(0x182030, 1.0));
+            ctx.FillRoundedRectangle(&rr, brush);
+            brush.SetColor(&color(BORDER_GLASS_RIM, 0.28));
+            ctx.DrawRoundedRectangle(&rr, brush, 1.0, None);
+            let tile = sz * 0.22;
+            let gap = (sz * 0.055).max(1.8);
+            let t_rad = (tile * 0.16).max(1.0);
+            let left_x = cx - gap * 0.5 - tile;
+            let right_x = cx + gap * 0.5;
+            let top_y = cy - gap * 0.5 - tile;
+            let bot_y = cy + gap * 0.5;
+            brush.SetColor(&color(0x38BDF8, 1.0));
+            for tx in [left_x, right_x] {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: tx, top: top_y, right: tx + tile, bottom: top_y + tile },
+                        radiusX: t_rad,
+                        radiusY: t_rad,
+                    },
+                    brush,
+                );
+            }
+            brush.SetColor(&color(0x0EA5E9, 1.0));
+            for tx in [left_x, right_x] {
+                ctx.FillRoundedRectangle(
+                    &D2D1_ROUNDED_RECT {
+                        rect: D2D_RECT_F { left: tx, top: bot_y, right: tx + tile, bottom: bot_y + tile },
+                        radiusX: t_rad,
+                        radiusY: t_rad,
+                    },
+                    brush,
+                );
+            }
+            true
+        }
         "explorer.exe" => {
             // macOS Finder squircle (dual-tone sky blue + crisp seam + smile).
             let rr = D2D1_ROUNDED_RECT { rect, radiusX: rad, radiusY: rad };
@@ -1434,7 +1472,8 @@ fn is_macos_builtin_icon(exe_key: &str) -> bool {
     let base = exe_key.rsplit(['\\', '/']).next().unwrap_or(exe_key);
     matches!(
         base,
-        "explorer.exe"
+        START_MENU_KEY
+            | "explorer.exe"
             | "wt.exe"
             | "windowsterminal.exe"
             | "cmd.exe"
@@ -1787,6 +1826,7 @@ enum LeftClickPlan {
     StatusOpenTab(ExpandedTab),
     StatusCmd(ControlCommand),
     CloseNativePopup(&'static str),
+    ToggleStartMenu,
     None,
 }
 
@@ -1799,6 +1839,7 @@ enum RightClickPlan {
     },
     StatusCmd(ControlCommand),
     BarMenu,
+    WinXMenu,
 }
 
 unsafe fn show_window_picker_popup(
@@ -2093,7 +2134,9 @@ unsafe extern "system" fn dock_wnd_proc(
                         dw.state.items.get(idx),
                         dw.last_layouts.iter().find(|l| l.index == idx),
                     ) {
-                        if item.windows.is_empty() {
+                        if item.exe_key == START_MENU_KEY {
+                            return (LeftClickPlan::ToggleStartMenu, None);
+                        } else if item.windows.is_empty() {
                             return (
                                 LeftClickPlan::Launch(item.exe_path.clone()),
                                 Some(dw.app_tx.clone()),
@@ -2230,6 +2273,9 @@ unsafe extern "system" fn dock_wnd_proc(
                 LeftClickPlan::CloseNativePopup(cls) => {
                     crate::services::controls::close_native_popup(cls);
                 }
+                LeftClickPlan::ToggleStartMenu => {
+                    crate::services::controls::toggle_start_menu();
+                }
                 LeftClickPlan::None => {}
             }
             return LRESULT(0);
@@ -2248,6 +2294,9 @@ unsafe extern "system" fn dock_wnd_proc(
                 let ly = py / dw.scale;
                 if let Some(idx) = hit_item_index(&dw.last_layouts, lx, ly) {
                     if let Some(item) = dw.state.items.get(idx) {
+                        if item.exe_key == START_MENU_KEY {
+                            return (RightClickPlan::WinXMenu, None);
+                        }
                         return (
                             RightClickPlan::ItemMenu {
                                 exe_path: item.exe_path.clone(),
@@ -2314,6 +2363,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(tx) = app_tx {
                         show_bar_menu_popup(hwnd, &tx);
                     }
+                }
+                RightClickPlan::WinXMenu => {
+                    crate::services::controls::open_win_x_menu();
                 }
             }
             return LRESULT(0);

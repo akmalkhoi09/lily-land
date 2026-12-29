@@ -12,6 +12,7 @@ pub const DOCK_PAD_X: f32 = 12.0;
 pub const DOCK_BOTTOM_MARGIN: f32 = 8.0;
 pub const DOCK_STATUS_GAP: f32 = 10.0;
 pub const DOCK_WIN_HEIGHT: i32 = 124;
+pub const START_MENU_KEY: &str = "__lily_start_menu__";
 
 pub fn status_pill_width(has_battery: bool) -> f32 {
     if has_battery { 268.0 } else { 216.0 }
@@ -79,13 +80,22 @@ impl DockState {
         foreground_exe: Option<&str>,
         foreground_hwnd: Option<isize>,
     ) {
-        let mut items: Vec<DockItem> = Vec::with_capacity(pinned_apps.len() + running.len());
-        let mut matched_keys: Vec<String> = Vec::new();
+        let mut items: Vec<DockItem> = Vec::with_capacity(1 + pinned_apps.len() + running.len());
+        let mut matched_keys: Vec<String> = vec![START_MENU_KEY.to_string()];
         let fg_key = foreground_exe.map(exe_key);
+
+        items.push(DockItem {
+            exe_path: START_MENU_KEY.to_string(),
+            exe_key: START_MENU_KEY.to_string(),
+            label: "Start".to_string(),
+            pinned: true,
+            windows: Vec::new(),
+            is_foreground: false,
+        });
 
         for path in pinned_apps {
             let key = exe_key(path);
-            if key.is_empty() || items.iter().any(|it| it.exe_key == key) {
+            if key.is_empty() || key == START_MENU_KEY || items.iter().any(|it| it.exe_key == key) {
                 continue;
             }
             let running_match = running.iter().find(|r| exe_key(&r.exe_path) == key);
@@ -336,15 +346,16 @@ mod tests {
             run_app("C:\\Apps\\discord.exe", "Discord", vec![20]),
         ];
         ds.sync_items(&pinned, &running, Some("c:\\apps\\discord.exe"), Some(20));
-        assert_eq!(ds.pinned_count, 2);
+        assert_eq!(ds.pinned_count, 3);
         assert_eq!(ds.foreground_hwnd, Some(20));
-        assert_eq!(ds.items.len(), 3);
-        assert!(ds.items[0].windows.is_empty());
-        assert_eq!(ds.items[1].windows.len(), 2);
-        assert_eq!(ds.items[1].windows[1].title, "Chrome #11");
-        assert!(ds.items[1].pinned);
-        assert!(!ds.items[2].pinned);
-        assert!(ds.items[2].is_foreground);
+        assert_eq!(ds.items.len(), 4);
+        assert_eq!(ds.items[0].exe_key, START_MENU_KEY);
+        assert!(ds.items[1].windows.is_empty());
+        assert_eq!(ds.items[2].windows.len(), 2);
+        assert_eq!(ds.items[2].windows[1].title, "Chrome #11");
+        assert!(ds.items[2].pinned);
+        assert!(!ds.items[3].pinned);
+        assert!(ds.items[3].is_foreground);
     }
 
     #[test]
@@ -362,8 +373,9 @@ mod tests {
         assert_eq!(status.top, bar.top);
         assert_eq!(status.bottom, bar.bottom);
         assert!(status.right <= 1440.0);
+        assert_eq!(layouts.len(), 3);
         assert!(layouts[0].icon_rect.left >= bar.left);
-        assert!(layouts[1].icon_rect.right <= bar.right);
+        assert!(layouts[2].icon_rect.right <= bar.right);
     }
 
     #[test]
@@ -405,7 +417,7 @@ mod tests {
         ds.sync_items(&pinned, &running, None, None);
         let status_w = 268.0;
         let (bar_rect, status_rect, _, layouts) = ds.compute_layout(1280.0, true, status_w);
-        assert_eq!(layouts.len(), 24);
+        assert_eq!(layouts.len(), 25);
         assert!(bar_rect.right + DOCK_STATUS_GAP <= status_rect.left + 0.01);
         for l in &layouts {
             assert!(l.icon_rect.left >= bar_rect.left - 0.01);

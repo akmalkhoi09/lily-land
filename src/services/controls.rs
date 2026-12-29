@@ -513,6 +513,30 @@ pub fn close_native_popup(target_class: &str) {
 pub fn close_native_popup(_target_class: &str) {}
 
 #[cfg(windows)]
+pub fn toggle_start_menu() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+
+    if !conflicting_modifiers_down() {
+        send_key_combo(&[VK_LWIN.0]);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn toggle_start_menu() {}
+
+#[cfg(windows)]
+pub fn open_win_x_menu() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN;
+
+    if !conflicting_modifiers_down() {
+        send_key_combo(&[VK_LWIN.0, b'X' as u16]);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn open_win_x_menu() {}
+
+#[cfg(windows)]
 fn device_active_capture_app(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
     use windows::core::Interface;
     use windows::Win32::Foundation::S_OK;
