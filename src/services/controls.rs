@@ -97,7 +97,9 @@ pub fn friendly_call_app_name(exe_name: &str) -> String {
         "Brave".to_string()
     } else {
         let stem = exe_name.rsplit(['\\', '/']).next().unwrap_or(exe_name);
-        if stem.len() >= 4 && stem[stem.len() - 4..].eq_ignore_ascii_case(".exe") {
+        if stem.as_bytes().len() >= 4
+            && stem.as_bytes()[stem.len() - 4..].eq_ignore_ascii_case(b".exe")
+        {
             stem[..stem.len() - 4].to_string()
         } else {
             stem.to_string()
@@ -142,6 +144,7 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                 let mut want_refresh = false;
                 let mut pending_vol: Option<u8> = None;
                 let mut pending_bright: Option<u8> = None;
+                let mut pending_popup: Option<ControlCommand> = None;
                 let mut other_cmds: Vec<ControlCommand> = Vec::new();
                 let mut cur = Some(first_cmd);
                 while let Some(cmd) = cur.take().or_else(|| rx.try_recv().ok()) {
@@ -149,6 +152,10 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                         ControlCommand::Refresh => want_refresh = true,
                         ControlCommand::SetVolume(p) => pending_vol = Some(p.min(100)),
                         ControlCommand::SetBrightness(p) => pending_bright = Some(p.min(100)),
+                        ControlCommand::ToggleQuickSettings { .. }
+                        | ControlCommand::OpenQuickWifi { .. }
+                        | ControlCommand::OpenQuickBluetooth { .. }
+                        | ControlCommand::ToggleTrayOverflow { .. } => pending_popup = Some(cmd),
                         other => other_cmds.push(other),
                     }
                 }
@@ -160,7 +167,7 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                     snap = read_full_snapshot(enumerator.as_ref());
                 }
                 if let Some(p) = pending_vol {
-                    if set_system_volume(p) {
+                    if set_system_volume(enumerator.as_ref(), p) {
                         snap.volume_pct = p;
                         snap.muted = p == 0;
                     }
@@ -170,9 +177,12 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                         snap.brightness_pct = Some(p);
                     }
                 }
-                for cmd in other_cmds {
-                    match cmd {
+                if let Some(popup_cmd) = pending_popup {
+                    thread::spawn(move || match popup_cmd {
                         ControlCommand::ToggleQuickSettings { anchor_x, dock_top } => {
+                            if conflicting_modifiers_down() {
+                                return;
+                            }
                             let was_open = is_foreground_class("ControlCenterWindow");
                             send_key_combo(&[
                                 windows::Win32::UI::Input::KeyboardAndMouse::VK_LWIN.0,
@@ -193,9 +203,17 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                         ControlCommand::ToggleTrayOverflow { anchor_x, dock_top } => {
                             toggle_tray_overflow(anchor_x, dock_top);
                         }
+                        _ => {}
+                    });
+                }
+                for cmd in other_cmds {
+                    match cmd {
                         ControlCommand::ToggleMute => {
-                            let next = !snap.muted;
-                            if set_system_mute(next) {
+                            let cur_muted = read_system_volume(enumerator.as_ref())
+                                .map(|(_, m)| m)
+                                .unwrap_or(snap.muted);
+                            let next = !cur_muted;
+                            if set_system_mute(enumerator.as_ref(), next) {
                                 snap.muted = next;
                             }
                         }
@@ -208,7 +226,8 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                             }
                         }
                         ControlCommand::ToggleDarkMode => {
-                            let next_dark = !snap.dark_mode;
+                            let cur_dark = read_windows_dark_mode();
+                            let next_dark = !cur_dark;
                             if set_windows_dark_mode(next_dark) {
                                 snap.dark_mode = next_dark;
                             }
@@ -222,7 +241,11 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                         },
                         ControlCommand::Refresh
                         | ControlCommand::SetVolume(_)
-                        | ControlCommand::SetBrightness(_) => {}
+                        | ControlCommand::SetBrightness(_)
+                        | ControlCommand::ToggleQuickSettings { .. }
+                        | ControlCommand::OpenQuickWifi { .. }
+                        | ControlCommand::OpenQuickBluetooth { .. }
+                        | ControlCommand::ToggleTrayOverflow { .. } => {}
                     }
                 }
                 if app_tx.send(AppEvent::ControlsUpdated(snap.clone())).is_err() {
@@ -240,7 +263,7 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
                 snap.mic_muted = mic_muted;
                 snap.mic_app = mic_app;
                 if tick % 3 == 0 {
-                    if let Some((vol, muted)) = read_system_volume() {
+                    if let Some((vol, muted)) = read_system_volume(enumerator.as_ref()) {
                         snap.volume_pct = vol;
                         snap.muted = muted;
                     }
@@ -273,7 +296,7 @@ fn run_controls_worker(rx: Receiver<ControlCommand>, app_tx: Sender<AppEvent>) {
 fn read_full_snapshot(
     enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
 ) -> ControlsSnapshot {
-    let (vol, muted) = read_system_volume().unwrap_or((50, false));
+    let (vol, muted) = read_system_volume(enumerator).unwrap_or((50, false));
     let (bat_pct, charging) = read_battery_status();
     let (mic_active, mic_muted, mic_app) = read_mic_status(enumerator);
     let (wifi_enabled, bluetooth_enabled) = read_radio_states();
@@ -307,7 +330,8 @@ fn read_radio_states() -> (bool, bool) {
     let Ok(radios) = op.get() else {
         return (true, false);
     };
-    let mut wifi_on = true;
+    let mut saw_wifi = false;
+    let mut wifi_on = false;
     let mut bt_on = false;
     let count = radios.Size().unwrap_or(0);
     for i in 0..count {
@@ -316,11 +340,12 @@ fn read_radio_states() -> (bool, bool) {
         let is_on = r.State().ok() == Some(RadioState::On);
         if kind == RadioKind::WiFi {
             wifi_on = is_on;
+            saw_wifi = true;
         } else if kind == RadioKind::Bluetooth {
             bt_on = is_on;
         }
     }
-    (wifi_on, bt_on)
+    (if saw_wifi { wifi_on } else { false }, bt_on)
 }
 
 #[cfg(windows)]
@@ -374,63 +399,64 @@ fn is_foreground_class(target_class: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn reposition_native_popup(target_class: &str, anchor_x: i32, dock_top: i32) {
-    use windows::Win32::Foundation::{HWND, RECT};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, SetWindowPos,
-        SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+fn conflicting_modifiers_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
     };
 
+    unsafe {
+        [VK_CONTROL.0, VK_SHIFT.0, VK_MENU.0]
+            .iter()
+            .any(|&vk| (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0)
+    }
+}
+
+#[cfg(windows)]
+fn move_popup_once(fg: windows::Win32::Foundation::HWND, anchor_x: i32, dock_top: i32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, GetWindowRect, SetWindowPos, SM_CXSCREEN, SWP_NOACTIVATE, SWP_NOSIZE,
+        SWP_NOZORDER,
+    };
+
+    unsafe {
+        let sw = GetSystemMetrics(SM_CXSCREEN);
+        let mut rc = RECT::default();
+        if GetWindowRect(fg, &mut rc).is_ok() {
+            let (x, y) = compute_popup_pos(
+                anchor_x,
+                dock_top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                sw,
+            );
+            let _ = SetWindowPos(
+                fg,
+                HWND::default(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn reposition_native_popup(target_class: &str, anchor_x: i32, dock_top: i32) {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
     for _ in 0..24 {
-        unsafe {
-            let fg = GetForegroundWindow();
-            if !fg.0.is_null() {
-                let mut buf = [0u16; 128];
-                let len = GetClassNameW(fg, &mut buf);
-                if len > 0 && String::from_utf16_lossy(&buf[..len as usize]) == target_class {
-                    let sw = GetSystemMetrics(SM_CXSCREEN);
-                    let mut rc = RECT::default();
-                    if GetWindowRect(fg, &mut rc).is_ok() {
-                        let (x, y) = compute_popup_pos(
-                            anchor_x,
-                            dock_top,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top,
-                            sw,
-                        );
-                        let _ = SetWindowPos(
-                            fg,
-                            HWND::default(),
-                            x,
-                            y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                    // Re-apply once after XAML finishes measuring height.
-                    thread::sleep(Duration::from_millis(60));
-                    if GetForegroundWindow() == fg && GetWindowRect(fg, &mut rc).is_ok() {
-                        let (x, y) = compute_popup_pos(
-                            anchor_x,
-                            dock_top,
-                            rc.right - rc.left,
-                            rc.bottom - rc.top,
-                            sw,
-                        );
-                        let _ = SetWindowPos(
-                            fg,
-                            HWND::default(),
-                            x,
-                            y,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
-                    }
-                    return;
-                }
+        if is_foreground_class(target_class) {
+            let fg = unsafe { GetForegroundWindow() };
+            move_popup_once(fg, anchor_x, dock_top);
+            // Re-apply once after XAML finishes measuring height.
+            thread::sleep(Duration::from_millis(60));
+            if unsafe { GetForegroundWindow() } == fg {
+                move_popup_once(fg, anchor_x, dock_top);
             }
+            return;
         }
         thread::sleep(Duration::from_millis(25));
     }
@@ -439,15 +465,32 @@ fn reposition_native_popup(target_class: &str, anchor_x: i32, dock_top: i32) {
 #[cfg(windows)]
 fn toggle_tray_overflow(anchor_x: i32, dock_top: i32) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN, VK_RETURN};
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
     if is_foreground_class("TopLevelWindowForOverflowXamlIsland") {
         send_key_combo(&[VK_ESCAPE.0]);
-    } else {
-        send_key_combo(&[VK_LWIN.0, b'B' as u16]);
-        thread::sleep(Duration::from_millis(120));
-        send_key_combo(&[VK_RETURN.0]);
-        reposition_native_popup("TopLevelWindowForOverflowXamlIsland", anchor_x, dock_top);
+        return;
     }
+    if conflicting_modifiers_down() {
+        return;
+    }
+    let prev_fg = unsafe { GetForegroundWindow() };
+    send_key_combo(&[VK_LWIN.0, b'B' as u16]);
+    let mut focused_shell = false;
+    for _ in 0..10 {
+        thread::sleep(Duration::from_millis(20));
+        let fg = unsafe { GetForegroundWindow() };
+        if is_foreground_class("Shell_TrayWnd") || (!fg.0.is_null() && fg != prev_fg) {
+            focused_shell = true;
+            break;
+        }
+    }
+    if !focused_shell {
+        // Never inject raw Enter into the user's active app if Win+B did not shift focus.
+        return;
+    }
+    send_key_combo(&[VK_RETURN.0]);
+    reposition_native_popup("TopLevelWindowForOverflowXamlIsland", anchor_x, dock_top);
 }
 
 #[cfg(windows)]
@@ -592,7 +635,10 @@ fn set_system_mic_mute(
 }
 
 #[cfg(windows)]
-fn with_endpoint_volume<T, F>(f: F) -> Option<T>
+fn with_endpoint_volume<T, F>(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    f: F,
+) -> Option<T>
 where
     F: FnOnce(&windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume) -> windows::core::Result<T>,
 {
@@ -601,17 +647,23 @@ where
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+        let owned: Option<IMMDeviceEnumerator> = if enumerator.is_none() {
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
+        } else {
+            None
+        };
+        let en = enumerator.or(owned.as_ref())?;
+        let device = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
         let vol: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None).ok()?;
         f(&vol).ok()
     }
 }
 
 #[cfg(windows)]
-fn read_system_volume() -> Option<(u8, bool)> {
-    with_endpoint_volume(|v| unsafe {
+fn read_system_volume(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+) -> Option<(u8, bool)> {
+    with_endpoint_volume(enumerator, |v| unsafe {
         let scalar = v.GetMasterVolumeLevelScalar()?;
         let muted = v.GetMute()?.as_bool();
         Ok(((scalar * 100.0).round().clamp(0.0, 100.0) as u8, muted))
@@ -619,9 +671,12 @@ fn read_system_volume() -> Option<(u8, bool)> {
 }
 
 #[cfg(windows)]
-fn set_system_volume(pct: u8) -> bool {
+fn set_system_volume(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    pct: u8,
+) -> bool {
     let scalar = (pct.min(100) as f32) / 100.0;
-    with_endpoint_volume(|v| unsafe {
+    with_endpoint_volume(enumerator, |v| unsafe {
         v.SetMasterVolumeLevelScalar(scalar, std::ptr::null())?;
         let _ = v.SetMute(pct == 0, std::ptr::null());
         Ok(())
@@ -630,8 +685,11 @@ fn set_system_volume(pct: u8) -> bool {
 }
 
 #[cfg(windows)]
-fn set_system_mute(muted: bool) -> bool {
-    with_endpoint_volume(|v| unsafe { v.SetMute(muted, std::ptr::null()) }).is_some()
+fn set_system_mute(
+    enumerator: Option<&windows::Win32::Media::Audio::IMMDeviceEnumerator>,
+    muted: bool,
+) -> bool {
+    with_endpoint_volume(enumerator, |v| unsafe { v.SetMute(muted, std::ptr::null()) }).is_some()
 }
 
 #[cfg(windows)]
@@ -887,6 +945,9 @@ mod tests {
         assert_eq!(friendly_call_app_name("chrome.exe"), "Chrome");
         assert_eq!(friendly_call_app_name("obs64.exe"), "OBS");
         assert_eq!(friendly_call_app_name("MyCallApp.Exe"), "MyCallApp");
+        assert_eq!(friendly_call_app_name("日本語"), "日本語");
+        assert_eq!(friendly_call_app_name("éaé"), "éaé");
+        assert_eq!(friendly_call_app_name("café.exe"), "café");
         assert_eq!(friendly_call_app_name(""), "");
     }
 

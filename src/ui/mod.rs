@@ -309,6 +309,10 @@ impl AppController {
     }
 
     fn render_now(&mut self) {
+        self.render_now_inner(true);
+    }
+
+    fn render_now_inner(&mut self, allow_retry: bool) {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame_at).as_secs_f32();
         self.last_frame_at = now;
@@ -415,6 +419,10 @@ impl AppController {
         };
         if need_recreate {
             self.recreate_dcomp();
+            if allow_retry {
+                self.render_now_inner(false);
+                return;
+            }
         }
         self.sync_anim_timer();
     }
@@ -602,7 +610,16 @@ impl AppController {
                 self.notif_svc.send(NotificationCommand::Dismiss(id));
             }
             UiAction::OpenSettings => {
+                if self.state.expanded {
+                    self.state.expanded = false;
+                    self.state.task_input_active = false;
+                    self.outside_safe_ticks = 0;
+                    let now_dt = Local::now().naive_local();
+                    self.state.sync_targets(now_dt, Instant::now());
+                    self.render_now();
+                }
                 dashboard::open_dashboard(self.make_dashboard_snapshot(), self.app_tx.clone());
+                return;
             }
         }
         let now_dt = Local::now().naive_local();
@@ -636,9 +653,11 @@ impl AppController {
 
         while let Ok(ev) = self.app_rx.try_recv() {
             match ev {
-                AppEvent::ConfigReloaded(cfg, _warn) => {
-                    self.apply_config(cfg, false);
-                    dirty = true;
+                AppEvent::ConfigReloaded(cfg, warn) => {
+                    if warn.is_none() {
+                        self.apply_config(cfg, false);
+                        dirty = true;
+                    }
                 }
                 AppEvent::MediaUpdated(media) => {
                     if let Some(m) = &media {

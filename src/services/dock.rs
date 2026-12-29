@@ -15,7 +15,6 @@ pub struct RunningApp {
     pub exe_path: String,
     pub label: String,
     pub windows: Vec<AppWindow>,
-    pub primary_hwnd: isize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,7 +26,7 @@ pub struct DockIconBgra {
 
 pub fn app_label_from_path(exe_path: &str) -> String {
     let base = exe_path.rsplit(['\\', '/']).next().unwrap_or(exe_path).trim();
-    let stem = if base.len() >= 4 && base[base.len() - 4..].eq_ignore_ascii_case(".exe") {
+    let stem = if base.as_bytes().len() >= 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".exe") {
         &base[..base.len() - 4]
     } else {
         base
@@ -123,7 +122,6 @@ pub fn merge_running_apps(
                     exe_path,
                     label: fallback_label,
                     windows: vec![AppWindow { hwnd, title }],
-                    primary_hwnd: hwnd,
                 },
             ));
         }
@@ -298,7 +296,11 @@ impl TaskbarGuard {
         if self.hidden {
             set_windows_taskbar_hidden(true);
             expand_work_area_full_screen();
-            if self.watchdog.is_none() {
+            let watchdog_dead = match self.watchdog.as_mut() {
+                None => true,
+                Some(child) => child.try_wait().ok().flatten().is_some(),
+            };
+            if watchdog_dead {
                 self.start_watchdog();
             }
         }
@@ -903,6 +905,9 @@ mod tests {
         assert_eq!(app_label_from_path("C:\\Windows\\explorer.exe"), "File Explorer");
         assert_eq!(app_label_from_path("C:\\Apps\\Code.EXE"), "VS Code");
         assert_eq!(app_label_from_path("C:\\Apps\\myTool.exe"), "MyTool");
+        assert_eq!(app_label_from_path("日本語"), "日本語");
+        assert_eq!(app_label_from_path("éaé"), "Éaé");
+        assert_eq!(app_label_from_path("C:\\Apps\\café.exe"), "Café");
     }
 
     #[test]

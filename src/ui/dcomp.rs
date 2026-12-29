@@ -227,14 +227,11 @@ impl BackdropLayer {
 }
 
 // Keep COM/DXGI/WinRT interfaces alive for the lifetime of the visual tree.
-#[allow(dead_code)]
 pub struct DCompContext {
-    pub width_px: u32,
-    pub height_px: u32,
     pub dpi: f32,
-    pub d3d_device: ID3D11Device,
+    _d3d_device: ID3D11Device,
     pub d2d_factory: ID2D1Factory1,
-    pub d2d_device: ID2D1Device,
+    _d2d_device: ID2D1Device,
     pub d2d_ctx: ID2D1DeviceContext,
     pub dwrite_factory: IDWriteFactory,
     pub swap_chain: IDXGISwapChain1,
@@ -346,12 +343,10 @@ impl DCompContext {
             children.InsertAtTop(&content_visual)?;
 
             let ctx = Self {
-                width_px: width,
-                height_px: height,
                 dpi: dpi.max(96.0),
-                d3d_device,
+                _d3d_device: d3d_device,
                 d2d_factory,
-                d2d_device,
+                _d2d_device: d2d_device,
                 d2d_ctx,
                 dwrite_factory,
                 swap_chain,
@@ -417,7 +412,7 @@ impl DCompContext {
         }
     }
 
-    pub fn bind_backbuffer(&self) -> Result<()> {
+    fn bind_backbuffer(&self) -> Result<()> {
         unsafe {
             let surface: IDXGISurface = self.swap_chain.GetBuffer(0)?;
             let props = D2D1_BITMAP_PROPERTIES1 {

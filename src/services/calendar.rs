@@ -152,22 +152,6 @@ pub fn is_id_holiday(date: NaiveDate) -> bool {
     holiday_name(date).is_some()
 }
 
-#[cfg(test)]
-pub fn upcoming_id_holiday(today: NaiveDate) -> Option<(&'static str, NaiveDate, i64)> {
-    ID_HOLIDAYS
-        .iter()
-        .filter_map(|(y, m, d, name)| {
-            let dt = NaiveDate::from_ymd_opt(*y, *m, *d)?;
-            let diff = (dt - today).num_days();
-            if diff >= 0 {
-                Some((*name, dt, diff))
-            } else {
-                None
-            }
-        })
-        .min_by_key(|(_, _, diff)| *diff)
-}
-
 pub fn build_month_grid(year: i32, month: u32, today: NaiveDate) -> Vec<CalendarCell> {
     let fallback_first = NaiveDate::from_ymd_opt(today.year(), today.month(), 1).unwrap_or(today);
     let first = NaiveDate::from_ymd_opt(year, month, 1).unwrap_or(fallback_first);
@@ -302,15 +286,6 @@ mod tests {
             holiday_name(NaiveDate::from_ymd_opt(2026, 12, 29).unwrap()),
             None
         );
-    }
-
-    #[test]
-    fn upcoming_holiday_from_dec_29_2026_is_new_year() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 29).unwrap();
-        let (name, dt, days) = upcoming_id_holiday(today).expect("holiday should exist");
-        assert_eq!(name, "Tahun Baru Masehi");
-        assert_eq!(dt, NaiveDate::from_ymd_opt(2027, 1, 1).unwrap());
-        assert_eq!(days, 3);
     }
 
     #[test]

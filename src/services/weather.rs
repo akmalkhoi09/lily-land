@@ -226,6 +226,15 @@ pub struct WeatherService {
     tx: Sender<WeatherCmd>,
 }
 
+fn coords_changed(old_lat: f64, old_lon: f64, new_lat: f64, new_lon: f64, eps: f64) -> bool {
+    new_lat.is_finite()
+        && new_lon.is_finite()
+        && (!old_lat.is_finite()
+            || !old_lon.is_finite()
+            || (new_lat - old_lat).abs() > eps
+            || (new_lon - old_lon).abs() > eps)
+}
+
 impl WeatherService {
     pub fn spawn(
         cache_root: PathBuf,
@@ -290,7 +299,7 @@ impl WeatherService {
                         while let Some(c) = pending.take().or_else(|| rx.try_recv().ok()) {
                             match c {
                                 WeatherCmd::UpdateLocation(nlat, nlon) => {
-                                    if (nlat - lat).abs() > 0.01 || (nlon - lon).abs() > 0.01 {
+                                    if coords_changed(lat, lon, nlat, nlon, 0.01) {
                                         lat = nlat;
                                         lon = nlon;
                                         has_good_snapshot = false;
@@ -386,5 +395,15 @@ mod tests {
         let geo = r#"{"results":[{"latitude":-6.9175,"longitude":107.6191}]}"#;
         assert_eq!(parse_geocode_json(geo), Some((-6.9175, 107.6191)));
         assert_eq!(parse_geocode_json(r#"{"results":[]}"#), None);
+    }
+
+    #[test]
+    fn coords_changed_handles_nan_and_invalid_values() {
+        assert!(coords_changed(f64::NAN, 106.8, -6.2, 106.8, 0.01));
+        assert!(coords_changed(-6.2, f64::INFINITY, -6.2, 106.8, 0.01));
+        assert!(!coords_changed(-6.2, 106.8, f64::NAN, 106.8, 0.01));
+        assert!(!coords_changed(-6.2, 106.8, -6.2, f64::INFINITY, 0.01));
+        assert!(!coords_changed(-6.2, 106.8, -6.205, 106.805, 0.01));
+        assert!(coords_changed(-6.2, 106.8, -6.9, 107.6, 0.01));
     }
 }

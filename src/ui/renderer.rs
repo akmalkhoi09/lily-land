@@ -1332,8 +1332,8 @@ impl IslandRenderer {
             "Siap"
         };
         let tiles1 = [
-            ("Wi-Fi", cs.wifi_label.as_str(), cs.wifi_label != "Terputus", false, UiAction::ControlOpenWifi),
-            ("Bluetooth", "Pengaturan", false, false, UiAction::ControlOpenBluetooth),
+            ("Wi-Fi", cs.wifi_label.as_str(), cs.wifi_enabled && cs.wifi_label != "Terputus", false, UiAction::ControlOpenWifi),
+            ("Bluetooth", if cs.bluetooth_enabled { "Nyala" } else { "Mati" }, cs.bluetooth_enabled, false, UiAction::ControlOpenBluetooth),
             ("Mode Gelap", if cs.dark_mode { "Nyala" } else { "Mati" }, cs.dark_mode, false, UiAction::ControlToggleDarkMode),
             ("Mikrofon", mic_sub, cs.mic_active && !cs.mic_muted, cs.mic_muted, UiAction::ControlToggleMicMute),
         ];

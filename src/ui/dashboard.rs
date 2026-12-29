@@ -272,7 +272,7 @@ fn get_dpi_scale(hwnd: HWND) -> f32 {
 }
 
 pub fn active_dashboard_hwnd() -> Option<HWND> {
-    DASH_STATE.with(|c| c.borrow().as_ref().map(|s| s.hwnd))
+    DASH_STATE.with(|c| c.try_borrow().ok().and_then(|b| b.as_ref().map(|s| s.hwnd)))
 }
 
 pub fn refresh_snapshot(snapshot: DashboardSnapshot) {
@@ -382,7 +382,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(dash_wnd_proc),
                 hInstance: hinstance.into(),
-                hIcon: crate::ui::tray::create_simple_tray_icon(),
+                hIcon: windows::Win32::UI::WindowsAndMessaging::HICON::default(),
                 lpszClassName: PCWSTR(class_name.as_ptr()),
                 hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
                 ..Default::default()
@@ -425,17 +425,8 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         return;
     }
 
-    // Blend native Windows 11 titlebar with Clearday surface (#FCFCFE) and set crisp Emerald Lily icons.
-    let big_icon = crate::ui::tray::load_app_icon(32);
-    let small_icon = crate::ui::tray::load_app_icon(16);
+    // Blend native Windows 11 titlebar with Clearday surface (#FCFCFE).
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON};
-        if !big_icon.0.is_null() {
-            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
-        }
-        if !small_icon.0.is_null() {
-            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
-        }
         let dark_mode: i32 = 0;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -549,6 +540,18 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         return;
     };
 
+    let big_icon = crate::ui::tray::load_app_icon(32);
+    let small_icon = crate::ui::tray::load_app_icon(16);
+    unsafe {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, ICON_BIG, ICON_SMALL, WM_SETICON};
+        if !big_icon.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_BIG as usize), LPARAM(big_icon.0 as isize));
+        }
+        if !small_icon.0.is_null() {
+            let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(ICON_SMALL as usize), LPARAM(small_icon.0 as isize));
+        }
+    }
+
     let media_ignore_text = snapshot.config.media.ignored_apps.join(", ");
     let notif_ignore_text = snapshot.config.notifications.ignored_apps.join(", ");
 
@@ -635,7 +638,7 @@ impl DashboardState {
         }
     }
 
-    fn submit_input(&mut self, field: InputField) {
+    fn submit_input(&mut self, field: InputField) -> Option<String> {
         match field {
             InputField::CityQuery => self.run_action(DashAction::SearchCity),
             InputField::MediaIgnore => self.run_action(DashAction::SaveMediaIgnore),
@@ -713,7 +716,7 @@ impl DashboardState {
         }
     }
 
-    fn run_action(&mut self, action: DashAction) {
+    fn run_action(&mut self, action: DashAction) -> Option<String> {
         match action {
             DashAction::SelectPage(page) => {
                 self.page = page;
@@ -813,12 +816,12 @@ impl DashboardState {
                     Ok(p) => p,
                     Err(err) => {
                         self.status_note = Some((format!("Gagal membaca lokasi executable: {err}"), true));
-                        return;
+                        return None;
                     }
                 };
                 if let Err(err) = sync_windows_autostart(next, &exe) {
                     self.status_note = Some((err, true));
-                    return;
+                    return None;
                 }
                 self.snapshot.config.general.auto_start = next;
                 self.persist_config(None);
@@ -858,7 +861,7 @@ impl DashboardState {
                     self.city_search =
                         CitySearchState::Error("Masukkan minimal 2 huruf nama kota.".to_string());
                     self.active_input = Some(InputField::CityQuery);
-                    return;
+                    return None;
                 }
                 self.city_search = CitySearchState::Loading;
                 let hwnd_raw = self.hwnd.0 as isize;
@@ -951,11 +954,11 @@ impl DashboardState {
             DashAction::RunSparseRegister => {
                 let cmd = find_packaging_dir().join("Daftar-Notifikasi.cmd");
                 if cmd.exists() {
-                    open_shell_target(self.hwnd, &cmd.to_string_lossy());
                     self.status_note = Some((
                         "Jendela registrasi dibuka. Ikuti instruksi di terminal tersebut.".to_string(),
                         false,
                     ));
+                    return Some(cmd.to_string_lossy().into_owned());
                 } else {
                     self.status_note = Some((
                         "File packaging/Daftar-Notifikasi.cmd tidak ditemukan.".to_string(),
@@ -964,22 +967,23 @@ impl DashboardState {
                 }
             }
             DashAction::OpenDeveloperSettings => {
-                open_shell_target(self.hwnd, "ms-settings:developers");
+                return Some("ms-settings:developers".to_string());
             }
             DashAction::OpenPrivacyNotifications => {
-                open_shell_target(self.hwnd, "ms-settings:privacy-notifications");
+                return Some("ms-settings:privacy-notifications".to_string());
             }
             DashAction::RefreshNotificationAccess => {
                 let _ = self.app_tx.send(AppEvent::RefreshNotificationAccess);
                 self.status_note = Some(("Memeriksa ulang izin notifikasi Windows...".to_string(), false));
             }
             DashAction::OpenPackagingFolder => {
-                open_shell_target(self.hwnd, &find_packaging_dir().to_string_lossy());
+                return Some(find_packaging_dir().to_string_lossy().into_owned());
             }
             DashAction::OpenConfigFile => {
-                open_shell_target(self.hwnd, &config_path().to_string_lossy());
+                return Some(config_path().to_string_lossy().into_owned());
             }
         }
+        None
     }
 
     fn paint(&mut self) {
@@ -1993,28 +1997,34 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_DPICHANGED => {
             let new_dpi = (wparam.0 & 0xFFFF) as f32;
             let suggested = lparam.0 as *const RECT;
+            let rect = if !suggested.is_null() {
+                Some(*suggested)
+            } else {
+                None
+            };
             DASH_STATE.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(s) = b.as_mut() {
                         if new_dpi >= 48.0 {
                             s.scale = new_dpi / 96.0;
+                            s.brand_bitmap = None;
                             s.rt = None;
-                        }
-                        if !suggested.is_null() {
-                            let r = &*suggested;
-                            let _ = SetWindowPos(
-                                hwnd,
-                                HWND::default(),
-                                r.left,
-                                r.top,
-                                r.right - r.left,
-                                r.bottom - r.top,
-                                SWP_NOZORDER,
-                            );
                         }
                     }
                 }
             });
+            // Run SetWindowPos after dropping DASH_STATE so synchronous WM_SIZE resizes and repaints.
+            if let Some(r) = rect {
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND::default(),
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
+                );
+            }
             return LRESULT(0);
         }
         WM_SETCURSOR => {
@@ -2086,14 +2096,14 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         WM_LBUTTONDOWN => {
             let px = (lparam.0 & 0xFFFF) as i16 as f32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
-            DASH_STATE.with(|c| {
+            let pending_shell = DASH_STATE.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(s) = b.as_mut() {
                         let lx = px / s.scale;
                         let ly = py / s.scale;
                         let act = hit_test(&s.hits, lx, ly).map(|i| s.hits[i].action.clone());
                         s.focused_idx = None;
-                        match act {
+                        let out = match act {
                             Some(a) => {
                                 let keep_input = matches!(
                                     a,
@@ -2105,16 +2115,22 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 if !keep_input {
                                     s.active_input = None;
                                 }
-                                s.run_action(a);
+                                s.run_action(a)
                             }
                             None => {
                                 s.active_input = None;
+                                None
                             }
-                        }
+                        };
                         s.paint();
+                        return out;
                     }
                 }
+                None
             });
+            if let Some(target) = pending_shell {
+                open_shell_target(hwnd, &target);
+            }
             return LRESULT(0);
         }
         WM_MOUSEWHEEL => {
@@ -2131,11 +2147,11 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_CHAR => {
             let code = wparam.0 as u32;
-            DASH_STATE.with(|c| {
+            let pending_shell = DASH_STATE.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(s) = b.as_mut() {
                         let Some(field) = s.active_input else {
-                            return;
+                            return None;
                         };
                         if code == 0x16 {
                             // Ctrl+V paste
@@ -2143,18 +2159,25 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 append_sanitized_paste(s.input_buffer_mut(field), &clip);
                                 s.paint();
                             }
-                            return;
+                            return None;
                         }
                         if let Some(ch) = char::from_u32(code) {
                             let submit = apply_input_char(s.input_buffer_mut(field), ch);
-                            if submit {
-                                s.submit_input(field);
-                            }
+                            let out = if submit {
+                                s.submit_input(field)
+                            } else {
+                                None
+                            };
                             s.paint();
+                            return out;
                         }
                     }
                 }
+                None
             });
+            if let Some(target) = pending_shell {
+                open_shell_target(hwnd, &target);
+            }
             return LRESULT(0);
         }
         WM_KEYDOWN => {
@@ -2177,7 +2200,7 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                 }
                 return LRESULT(0);
             }
-            DASH_STATE.with(|c| {
+            let pending_shell = DASH_STATE.with(|c| {
                 if let Ok(mut b) = c.try_borrow_mut() {
                     if let Some(s) = b.as_mut() {
                         if s.active_input.is_some() {
@@ -2185,7 +2208,7 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                                 s.active_input = None;
                                 s.paint();
                             }
-                            return;
+                            return None;
                         }
                         if vk == VK_TAB.0 && !s.hits.is_empty() {
                             let n = s.hits.len() as isize;
@@ -2196,14 +2219,19 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         } else if vk == VK_RETURN.0 || vk == VK_SPACE.0 {
                             if let Some(fi) = s.focused_idx {
                                 if let Some(act) = s.hits.get(fi).map(|h| h.action.clone()) {
-                                    s.run_action(act);
+                                    let out = s.run_action(act);
                                     s.paint();
+                                    return out;
                                 }
                             }
                         }
                     }
                 }
+                None
             });
+            if let Some(target) = pending_shell {
+                open_shell_target(hwnd, &target);
+            }
             return LRESULT(0);
         }
         WM_DASH_CITY_RESULTS => {
@@ -2230,14 +2258,16 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
         }
         WM_DESTROY => {
             DASH_STATE.with(|c| {
-                if let Some(mut s) = c.borrow_mut().take() {
-                    s.brand_bitmap = None;
-                    s.rt = None;
-                    if !s.small_icon.0.is_null() {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(s.small_icon);
-                    }
-                    if !s.big_icon.0.is_null() {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(s.big_icon);
+                if let Ok(mut b) = c.try_borrow_mut() {
+                    if let Some(mut s) = b.take() {
+                        s.brand_bitmap = None;
+                        s.rt = None;
+                        if !s.small_icon.0.is_null() {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(s.small_icon);
+                        }
+                        if !s.big_icon.0.is_null() {
+                            let _ = windows::Win32::UI::WindowsAndMessaging::DestroyIcon(s.big_icon);
+                        }
                     }
                 }
             });
@@ -2274,8 +2304,6 @@ mod tests {
         assert!(ratio(DASH_INK, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_INK_ON_DARK, DASH_INK) >= 4.5);
         assert!(ratio(DASH_INK_SECONDARY, DASH_BG) >= 4.5);
-        assert!(ratio(DASH_INK_SECONDARY, DASH_SIDEBAR) >= 4.5);
-        assert!(ratio(DASH_INK_SECONDARY, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_INK_SECONDARY, DASH_SIDEBAR) >= 4.5);
         assert!(ratio(DASH_INK_SECONDARY, DASH_CARD) >= 4.5);
         assert!(ratio(DASH_PRIMARY, DASH_CARD) >= 4.5);

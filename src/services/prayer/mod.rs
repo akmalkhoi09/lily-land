@@ -299,9 +299,15 @@ fn run_prayer_worker(
                 while let Some(c) = pending.take().or_else(|| rx.try_recv().ok()) {
                     match c {
                         PrayerWorkerCmd::UpdateConfig(new_cfg) => {
+                            let lat_changed = new_cfg.latitude.is_finite()
+                                && (!cfg.latitude.is_finite()
+                                    || (new_cfg.latitude - cfg.latitude).abs() > 1e-6);
+                            let lon_changed = new_cfg.longitude.is_finite()
+                                && (!cfg.longitude.is_finite()
+                                    || (new_cfg.longitude - cfg.longitude).abs() > 1e-6);
                             if new_cfg.city_id != cfg.city_id
-                                || (new_cfg.latitude - cfg.latitude).abs() > 1e-6
-                                || (new_cfg.longitude - cfg.longitude).abs() > 1e-6
+                                || lat_changed
+                                || lon_changed
                                 || new_cfg.timezone_offset_hours != cfg.timezone_offset_hours
                             {
                                 loaded_key = None;

@@ -234,6 +234,20 @@ impl DockState {
 
         let slide_px = (1.0 - self.reveal_spring.value.clamp(0.0, 1.0)) * (DOCK_BAR_H + 22.0);
         let max_bar_w = (win_w - status_w - DOCK_STATUS_GAP - 16.0).max(88.0);
+        let max_content_w = (max_bar_w - DOCK_PAD_X * 2.0).max(40.0);
+        let fit = if content_w > max_content_w {
+            max_content_w / content_w
+        } else {
+            1.0
+        };
+        let icon_gap = DOCK_ICON_GAP * fit;
+        let div_gap = DOCK_DIVIDER_GAP * fit;
+        if fit < 1.0 {
+            for sz in &mut sizes {
+                *sz *= fit;
+            }
+            content_w *= fit;
+        }
         let bar_w = (content_w + DOCK_PAD_X * 2.0).max(88.0).min(max_bar_w);
         let total_w = bar_w + DOCK_STATUS_GAP + status_w;
         let bar_left = (win_w - total_w) * 0.5;
@@ -259,10 +273,10 @@ impl DockState {
 
         for (i, &sz) in sizes.iter().enumerate() {
             if has_divider && i == self.pinned_count {
-                divider_x = Some(x + DOCK_DIVIDER_GAP * 0.5 - DOCK_ICON_GAP * 0.5);
-                x += DOCK_DIVIDER_GAP;
+                divider_x = Some(x + div_gap * 0.5 - icon_gap * 0.5);
+                x += div_gap;
             }
-            let lift = (sz - DOCK_ICON_BASE) * 0.25;
+            let lift = (sz - DOCK_ICON_BASE * fit).max(0.0) * 0.25;
             let bottom = icon_base_bottom - lift;
             let top = bottom - sz;
             let icon_rect = D2D_RECT_F {
@@ -272,9 +286,9 @@ impl DockState {
                 bottom,
             };
             let hit_rect = D2D_RECT_F {
-                left: x - DOCK_ICON_GAP * 0.5,
+                left: x - icon_gap * 0.5,
                 top: top - 4.0,
-                right: x + sz + DOCK_ICON_GAP * 0.5,
+                right: x + sz + icon_gap * 0.5,
                 bottom: bar_bottom,
             };
             layouts.push(DockItemLayout {
@@ -284,7 +298,7 @@ impl DockState {
                 icon_rect,
                 hit_rect,
             });
-            x += sz + DOCK_ICON_GAP;
+            x += sz + icon_gap;
         }
 
         (bar_rect, status_rect, divider_x, layouts)
@@ -306,7 +320,6 @@ mod tests {
         RunningApp {
             exe_path: path.to_string(),
             label: label.to_string(),
-            primary_hwnd: hwnds.first().copied().unwrap_or(0),
             windows,
         }
     }
@@ -378,5 +391,25 @@ mod tests {
         ds.fullscreen_hidden = true;
         ds.sync_reveal_target(&cfg, false);
         assert_eq!(ds.reveal_spring.target, 0.0);
+    }
+
+    #[test]
+    fn compute_layout_scales_down_when_many_apps_overflow() {
+        let mut ds = DockState::new();
+        let pinned: Vec<String> = (0..12)
+            .map(|i| format!("C:\\Apps\\pin{i}.exe"))
+            .collect();
+        let running: Vec<RunningApp> = (0..12)
+            .map(|i| run_app(&format!("C:\\Apps\\run{i}.exe"), "App", vec![100 + i]))
+            .collect();
+        ds.sync_items(&pinned, &running, None, None);
+        let status_w = 268.0;
+        let (bar_rect, status_rect, _, layouts) = ds.compute_layout(1280.0, true, status_w);
+        assert_eq!(layouts.len(), 24);
+        assert!(bar_rect.right + DOCK_STATUS_GAP <= status_rect.left + 0.01);
+        for l in &layouts {
+            assert!(l.icon_rect.left >= bar_rect.left - 0.01);
+            assert!(l.icon_rect.right <= bar_rect.right + 0.01);
+        }
     }
 }

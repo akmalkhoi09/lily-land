@@ -4,7 +4,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const WINDOWS_EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+const MAX_PLAYBACK_EXTRAPOLATE_MS: u64 = 6 * 3_600_000;
+
+fn now_windows_100ns() -> i64 {
+    let unix_100ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_mul(10_000_000) + (d.subsec_nanos() / 100) as u64)
+        .unwrap_or(0);
+    unix_100ns.saturating_add(WINDOWS_EPOCH_DIFF_SECS * 10_000_000) as i64
+}
+
+fn adjust_playing_position_ms(
+    base_pos_ms: u64,
+    duration_ms: u64,
+    last_updated_100ns: i64,
+    now_100ns: i64,
+    playing: bool,
+) -> u64 {
+    if !playing || last_updated_100ns <= 0 || now_100ns <= last_updated_100ns {
+        return base_pos_ms;
+    }
+    let delta_ms = ((now_100ns - last_updated_100ns) / 10_000) as u64;
+    if delta_ms > MAX_PLAYBACK_EXTRAPOLATE_MS {
+        return base_pos_ms;
+    }
+    let adjusted = base_pos_ms.saturating_add(delta_ms);
+    if duration_ms > 0 {
+        adjusted.min(duration_ms)
+    } else {
+        adjusted
+    }
+}
 
 pub struct SmtcService {
     cmd_tx: Sender<MediaCommand>,
@@ -185,7 +218,7 @@ fn run_smtc_worker(
                         .map(|s| s.to_string_lossy())
                         .unwrap_or_default();
                     let timeline = session.GetTimelineProperties().ok();
-                    let position_ms = timeline
+                    let raw_position_ms = timeline
                         .as_ref()
                         .and_then(|t| t.Position().ok())
                         .map(|ts| (ts.Duration / 10_000).max(0) as u64)
@@ -195,6 +228,18 @@ fn run_smtc_worker(
                         .and_then(|t| t.EndTime().ok())
                         .map(|ts| (ts.Duration / 10_000).max(0) as u64)
                         .unwrap_or(0);
+                    let last_updated_100ns = timeline
+                        .as_ref()
+                        .and_then(|t| t.LastUpdatedTime().ok())
+                        .map(|dt| dt.UniversalTime)
+                        .unwrap_or(0);
+                    let position_ms = adjust_playing_position_ms(
+                        raw_position_ms,
+                        duration_ms,
+                        last_updated_100ns,
+                        now_windows_100ns(),
+                        status == PlaybackStatus::Playing,
+                    );
 
                     if should_filter_media(&title, status, duration_ms, skip_flag) {
                         None
@@ -376,5 +421,31 @@ mod tests {
         assert!(should_filter_media("Ding", PlaybackStatus::Playing, 5_000, true));
         assert!(!should_filter_media("Song", PlaybackStatus::Playing, 180_000, true));
         assert!(!should_filter_media("Live", PlaybackStatus::Playing, 0, true));
+    }
+
+    #[test]
+    fn adjust_playing_position_extrapolates_and_clamps_safely() {
+        let t0 = 134_000_000_000_000_000i64;
+        assert_eq!(
+            adjust_playing_position_ms(10_000, 180_000, t0, t0 + 15_000 * 10_000, true),
+            25_000
+        );
+        // Paused never extrapolates.
+        assert_eq!(
+            adjust_playing_position_ms(10_000, 180_000, t0, t0 + 15_000 * 10_000, false),
+            10_000
+        );
+        // Clamp at track duration.
+        assert_eq!(
+            adjust_playing_position_ms(175_000, 180_000, t0, t0 + 15_000 * 10_000, true),
+            180_000
+        );
+        // Zero / future / excessive delta ignored.
+        assert_eq!(adjust_playing_position_ms(10_000, 180_000, 0, t0, true), 10_000);
+        assert_eq!(adjust_playing_position_ms(10_000, 180_000, t0 + 100, t0, true), 10_000);
+        assert_eq!(
+            adjust_playing_position_ms(10_000, 180_000, t0, t0 + 7 * 3_600_000 * 10_000, true),
+            10_000
+        );
     }
 }

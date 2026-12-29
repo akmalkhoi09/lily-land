@@ -205,6 +205,21 @@ pub fn cache_dir() -> PathBuf {
 }
 
 impl AppConfig {
+    pub fn sanitize(&mut self) {
+        if !self.prayer.latitude.is_finite() {
+            self.prayer.latitude = -6.2088;
+        } else {
+            self.prayer.latitude = self.prayer.latitude.clamp(-90.0, 90.0);
+        }
+        if !self.prayer.longitude.is_finite() {
+            self.prayer.longitude = 106.8456;
+        } else {
+            self.prayer.longitude = self.prayer.longitude.clamp(-180.0, 180.0);
+        }
+        self.island.hover_delay_ms = self.island.hover_delay_ms.min(5_000);
+        self.island.top_offset_px = self.island.top_offset_px.clamp(0, 64);
+    }
+
     pub fn load_or_create(path: &Path) -> (Self, Option<String>) {
         if !path.exists() {
             let defaults = Self::default();
@@ -228,7 +243,10 @@ impl AppConfig {
         };
 
         match toml::from_str::<Self>(&content) {
-            Ok(cfg) => (cfg, None),
+            Ok(mut cfg) => {
+                cfg.sanitize();
+                (cfg, None)
+            }
             Err(err) => (
                 Self::default(),
                 Some(format!(
@@ -239,16 +257,10 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("Gagal membuat folder konfigurasi: {e}"))?;
-        }
         let body = toml::to_string_pretty(self)
             .map_err(|e| format!("Gagal menulis format TOML: {e}"))?;
-        let tmp = path.with_extension("toml.tmp");
-        fs::write(&tmp, body).map_err(|e| format!("Gagal menyimpan config sementara: {e}"))?;
-        fs::rename(&tmp, path).map_err(|e| format!("Gagal memperbarui config.toml: {e}"))?;
-        Ok(())
+        crate::services::atomic_write_file(path, body.as_bytes())
+            .map_err(|e| format!("Gagal memperbarui config.toml: {e}"))
     }
 }
 
@@ -463,5 +475,27 @@ mod tests {
         assert!(is_app_ignored(&ignored, "Chrome.exe", "Google Chrome"));
         assert!(is_app_ignored(&ignored, "com.squirrel.discord", "Discord"));
         assert!(!is_app_ignored(&ignored, "Spotify.exe", "Spotify"));
+    }
+
+    #[test]
+    fn sanitize_clamps_nan_coords_and_extreme_bounds() {
+        let mut cfg = AppConfig::default();
+        cfg.prayer.latitude = f64::NAN;
+        cfg.prayer.longitude = f64::INFINITY;
+        cfg.island.hover_delay_ms = u64::MAX;
+        cfg.island.top_offset_px = 500;
+        cfg.sanitize();
+        assert_eq!(cfg.prayer.latitude, -6.2088);
+        assert_eq!(cfg.prayer.longitude, 106.8456);
+        assert_eq!(cfg.island.hover_delay_ms, 5_000);
+        assert_eq!(cfg.island.top_offset_px, 64);
+
+        cfg.prayer.latitude = 999.0;
+        cfg.prayer.longitude = -999.0;
+        cfg.island.top_offset_px = -10;
+        cfg.sanitize();
+        assert_eq!(cfg.prayer.latitude, 90.0);
+        assert_eq!(cfg.prayer.longitude, -180.0);
+        assert_eq!(cfg.island.top_offset_px, 0);
     }
 }

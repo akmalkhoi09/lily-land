@@ -21,7 +21,7 @@ use chrono::{Datelike, Local};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::mpsc::Sender;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -82,6 +82,12 @@ enum StatusPart {
     Clock,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NativePopupKind {
+    QuickSettings,
+    TrayOverflow,
+}
+
 type RgnBox = (i32, i32, i32, i32);
 
 pub struct DockWindow {
@@ -96,7 +102,8 @@ pub struct DockWindow {
     fmt_clock: IDWriteTextFormat,
     fmt_date: IDWriteTextFormat,
     fmt_bat_pct: IDWriteTextFormat,
-    icon_cache: HashMap<String, Option<ID2D1Bitmap>>,
+    // (cached bitmap, already tried with a live HWND)
+    icon_cache: HashMap<String, (Option<ID2D1Bitmap>, bool)>,
     state: DockState,
     config: AppConfig,
     controls: ControlsSnapshot,
@@ -116,6 +123,7 @@ pub struct DockWindow {
     last_rgn_key: Option<(RgnBox, RgnBox, Option<RgnBox>)>,
     last_backdrop_key: Option<(bool, RgnBox, RgnBox)>,
     last_frame_at: Instant,
+    last_popup_seen: Option<(NativePopupKind, Instant)>,
     anim_timer_running: bool,
     hover_tracking: bool,
     window_shown: bool,
@@ -301,6 +309,7 @@ pub fn init_dock(
         last_rgn_key: None,
         last_backdrop_key: None,
         last_frame_at: Instant::now(),
+        last_popup_seen: None,
         anim_timer_running: false,
         hover_tracking: false,
         window_shown: false,
@@ -341,6 +350,8 @@ pub fn update_apps(
                     dw.foreground_exe.as_deref(),
                     dw.foreground_hwnd,
                 );
+                dw.icon_cache
+                    .retain(|k, _| dw.state.items.iter().any(|it| &it.exe_key == k));
                 dw.render_now();
             }
         }
@@ -383,6 +394,8 @@ pub fn update_config(config: AppConfig, os_transparency: bool, os_reduced_motion
                     dw.foreground_exe.as_deref(),
                     dw.foreground_hwnd,
                 );
+                dw.icon_cache
+                    .retain(|k, _| dw.state.items.iter().any(|it| &it.exe_key == k));
                 dw.state.sync_reveal_target(&dw.config.dock, dw.slim_context);
                 dw.render_now();
             }
@@ -422,6 +435,10 @@ pub fn poll_edge_reveal() {
     DOCK_CTX.with(|cell| {
         if let Ok(mut b) = cell.try_borrow_mut() {
             if let Some(dw) = b.as_mut() {
+                let open_popup = foreground_native_popup();
+                if let Some(kind) = open_popup {
+                    dw.last_popup_seen = Some((kind, Instant::now()));
+                }
                 if !dw.config.dock.enabled
                     || dw.state.fullscreen_hidden
                     || !dw.config.dock.auto_hide_on_maximized
@@ -445,7 +462,7 @@ pub fn poll_edge_reveal() {
                         dw.render_now();
                     }
                 } else {
-                    if is_native_tray_popup_open() {
+                    if open_popup.is_some() {
                         dw.leave_hide_ticks = 0;
                         return;
                     }
@@ -527,10 +544,15 @@ impl DockWindow {
     }
 
     fn ensure_icon(&mut self, ctx: &ID2D1RenderTarget, item: &DockItem) -> Option<ID2D1Bitmap> {
-        if let Some(cached) = self.icon_cache.get(&item.exe_key) {
-            return cached.clone();
+        if is_macos_builtin_icon(&item.exe_key) {
+            return None;
         }
         let sample_hwnd = item.windows.first().map(|w| w.hwnd);
+        if let Some((cached, tried_hwnd)) = self.icon_cache.get(&item.exe_key) {
+            if cached.is_some() || *tried_hwnd || sample_hwnd.is_none() {
+                return cached.clone();
+            }
+        }
         let bmp = extract_app_icon(&item.exe_path, sample_hwnd).and_then(|icon| {
             let props = D2D1_BITMAP_PROPERTIES {
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -549,7 +571,8 @@ impl DockWindow {
                     .ok()
             }
         });
-        self.icon_cache.insert(item.exe_key.clone(), bmp.clone());
+        self.icon_cache
+            .insert(item.exe_key.clone(), (bmp.clone(), sample_hwnd.is_some()));
         bmp
     }
 
@@ -929,6 +952,10 @@ impl DockWindow {
     }
 
     fn render_now(&mut self) {
+        self.render_now_inner(true);
+    }
+
+    fn render_now_inner(&mut self, allow_retry: bool) {
         let now = Instant::now();
         let dt = now.saturating_duration_since(self.last_frame_at).as_secs_f32();
         self.last_frame_at = now;
@@ -1255,15 +1282,16 @@ impl DockWindow {
         };
         if need_recreate {
             self.recreate_dcomp();
+            if allow_retry {
+                self.render_now_inner(false);
+                return;
+            }
         }
         self.sync_anim_timer(moving);
     }
 
-    fn toggle_pin(&mut self, index: usize) {
-        let Some(item) = self.state.items.get(index).cloned() else {
-            return;
-        };
-        let key = exe_key(&item.exe_path);
+    fn toggle_pin(&mut self, exe_path: &str) {
+        let key = exe_key(exe_path);
         if let Some(pos) = self
             .config
             .dock
@@ -1273,15 +1301,20 @@ impl DockWindow {
         {
             self.config.dock.pinned_apps.remove(pos);
         } else {
-            self.config.dock.pinned_apps.push(item.exe_path);
+            self.config.dock.pinned_apps.push(exe_path.to_string());
         }
         let _ = self.config.save(&config_path());
+        let _ = self
+            .app_tx
+            .send(AppEvent::ConfigReloaded(self.config.clone(), None));
         self.state.sync_items(
             &self.config.dock.pinned_apps,
             &self.running_apps,
             self.foreground_exe.as_deref(),
             self.foreground_hwnd,
         );
+        self.icon_cache
+            .retain(|k, _| self.state.items.iter().any(|it| &it.exe_key == k));
         self.render_now();
     }
 }
@@ -1397,22 +1430,39 @@ unsafe fn draw_chevron_up_icon(
     );
 }
 
-fn is_native_tray_popup_open() -> bool {
-    let qs_cls = wide("ControlCenterWindow");
-    let ov_cls = wide("TopLevelWindowForOverflowXamlIsland");
+fn is_macos_builtin_icon(exe_key: &str) -> bool {
+    let base = exe_key.rsplit(['\\', '/']).next().unwrap_or(exe_key);
+    matches!(
+        base,
+        "explorer.exe"
+            | "wt.exe"
+            | "windowsterminal.exe"
+            | "cmd.exe"
+            | "powershell.exe"
+            | "pwsh.exe"
+            | "notepad.exe"
+    )
+}
+
+fn foreground_native_popup() -> Option<NativePopupKind> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+
     unsafe {
-        for cls in [qs_cls.as_ptr(), ov_cls.as_ptr()] {
-            if let Ok(h) = windows::Win32::UI::WindowsAndMessaging::FindWindowW(
-                PCWSTR(cls),
-                PCWSTR::null(),
-            ) {
-                if !h.0.is_null() && IsWindowVisible(h).as_bool() {
-                    return true;
-                }
-            }
+        let fg = GetForegroundWindow();
+        if fg.0.is_null() {
+            return None;
+        }
+        let mut buf = [0u16; 128];
+        let len = GetClassNameW(fg, &mut buf);
+        if len <= 0 {
+            return None;
+        }
+        match String::from_utf16_lossy(&buf[..len as usize]).as_str() {
+            "ControlCenterWindow" => Some(NativePopupKind::QuickSettings),
+            "TopLevelWindowForOverflowXamlIsland" => Some(NativePopupKind::TrayOverflow),
+            _ => None,
         }
     }
-    false
 }
 
 unsafe fn draw_wifi_icon(
@@ -1720,7 +1770,6 @@ enum LeftClickPlan {
 
 enum RightClickPlan {
     ItemMenu {
-        index: usize,
         exe_path: String,
         pinned: bool,
         windows: Vec<AppWindow>,
@@ -2009,10 +2058,10 @@ unsafe extern "system" fn dock_wnd_proc(
             let px = (lparam.0 & 0xFFFF) as i16 as f32;
             let py = ((lparam.0 >> 16) & 0xFFFF) as i16 as f32;
             let (plan, app_tx) = DOCK_CTX.with(|cell| {
-                let Ok(b) = cell.try_borrow() else {
+                let Ok(mut b) = cell.try_borrow_mut() else {
                     return (LeftClickPlan::None, None);
                 };
-                let Some(dw) = b.as_ref() else {
+                let Some(dw) = b.as_mut() else {
                     return (LeftClickPlan::None, None);
                 };
                 let lx = px / dw.scale;
@@ -2066,19 +2115,39 @@ unsafe extern "system" fn dock_wnd_proc(
                     let _ = ClientToScreen(hwnd, &mut anchor);
                     let plan = match sp {
                         StatusPart::TrayOverflow => {
-                            LeftClickPlan::StatusCmd(ControlCommand::ToggleTrayOverflow {
-                                anchor_x: anchor.x,
-                                dock_top: anchor.y,
-                            })
+                            let expected = NativePopupKind::TrayOverflow;
+                            let recently_open = foreground_native_popup() == Some(expected)
+                                || dw.last_popup_seen.is_some_and(|(k, t)| {
+                                    k == expected && t.elapsed() <= Duration::from_millis(350)
+                                });
+                            if recently_open {
+                                dw.last_popup_seen = None;
+                                LeftClickPlan::None
+                            } else {
+                                LeftClickPlan::StatusCmd(ControlCommand::ToggleTrayOverflow {
+                                    anchor_x: anchor.x,
+                                    dock_top: anchor.y,
+                                })
+                            }
                         }
                         StatusPart::Wifi
                         | StatusPart::Bluetooth
                         | StatusPart::Volume
                         | StatusPart::Battery => {
-                            LeftClickPlan::StatusCmd(ControlCommand::ToggleQuickSettings {
-                                anchor_x: anchor.x,
-                                dock_top: anchor.y,
-                            })
+                            let expected = NativePopupKind::QuickSettings;
+                            let recently_open = foreground_native_popup() == Some(expected)
+                                || dw.last_popup_seen.is_some_and(|(k, t)| {
+                                    k == expected && t.elapsed() <= Duration::from_millis(350)
+                                });
+                            if recently_open {
+                                dw.last_popup_seen = None;
+                                LeftClickPlan::None
+                            } else {
+                                LeftClickPlan::StatusCmd(ControlCommand::ToggleQuickSettings {
+                                    anchor_x: anchor.x,
+                                    dock_top: anchor.y,
+                                })
+                            }
                         }
                         StatusPart::Clock => LeftClickPlan::StatusOpenTab(ExpandedTab::Calendar),
                     };
@@ -2138,7 +2207,6 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(item) = dw.state.items.get(idx) {
                         return (
                             RightClickPlan::ItemMenu {
-                                index: idx,
                                 exe_path: item.exe_path.clone(),
                                 pinned: item.pinned,
                                 windows: item.windows.clone(),
@@ -2177,7 +2245,6 @@ unsafe extern "system" fn dock_wnd_proc(
 
             match plan {
                 RightClickPlan::ItemMenu {
-                    index,
                     exe_path,
                     pinned,
                     windows,
@@ -2189,7 +2256,7 @@ unsafe extern "system" fn dock_wnd_proc(
                         DOCK_CTX.with(|cell| {
                             if let Ok(mut b) = cell.try_borrow_mut() {
                                 if let Some(dw) = b.as_mut() {
-                                    dw.toggle_pin(index);
+                                    dw.toggle_pin(&exe_path);
                                 }
                             }
                         });
@@ -2241,6 +2308,7 @@ unsafe extern "system" fn dock_wnd_proc(
                 if let Ok(mut b) = cell.try_borrow_mut() {
                     if let Some(dw) = b.as_mut() {
                         dw.reposition();
+                        dw.recreate_dcomp();
                         dw.render_now();
                     }
                 }
