@@ -50,6 +50,7 @@ pub fn app_label_from_path(exe_path: &str) -> String {
         "zoom" => "Zoom".to_string(),
         "slack" => "Slack".to_string(),
         "obs64" | "obs32" => "OBS".to_string(),
+        "lily-land" => "Lily-Land".to_string(),
         _ => {
             let mut chars = stem.chars();
             match chars.next() {
@@ -618,6 +619,24 @@ impl DockService {
     }
 }
 
+fn allow_window_class(cls: &str, is_self_pid: bool) -> bool {
+    if is_self_pid {
+        return cls == "LilyLandDashboard";
+    }
+    !matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "LilyLandIsland"
+            | "LilyLandDock"
+            | "ControlCenterWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Core.CoreWindow"
+    )
+}
+
 #[cfg(windows)]
 fn scan_running_windows() -> (Vec<(String, isize, String)>, Option<String>, Option<isize>) {
     use windows::Win32::Foundation::{BOOL, HWND, LPARAM};
@@ -665,28 +684,18 @@ fn scan_running_windows() -> (Vec<(String, isize, String)>, Option<String>, Opti
 
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == 0 || pid == ctx.self_pid {
+        if pid == 0 {
             return BOOL(1);
         }
         let mut cls_buf = [0u16; 64];
         let clen = GetClassNameW(hwnd, &mut cls_buf);
-        if clen > 0 {
-            let cls = String::from_utf16_lossy(&cls_buf[..clen as usize]);
-            if matches!(
-                cls.as_str(),
-                "Progman"
-                    | "WorkerW"
-                    | "Shell_TrayWnd"
-                    | "Shell_SecondaryTrayWnd"
-                    | "LilyLandIsland"
-                    | "LilyLandDashboard"
-                    | "LilyLandDock"
-                    | "ControlCenterWindow"
-                    | "TopLevelWindowForOverflowXamlIsland"
-                    | "Windows.UI.Core.CoreWindow"
-            ) {
-                return BOOL(1);
-            }
+        let cls = if clen > 0 {
+            String::from_utf16_lossy(&cls_buf[..clen as usize])
+        } else {
+            String::new()
+        };
+        if !allow_window_class(&cls, pid == ctx.self_pid) {
+            return BOOL(1);
         }
         let mut title_buf = [0u16; 128];
         let tlen = GetWindowTextW(hwnd, &mut title_buf);
@@ -713,8 +722,24 @@ fn scan_running_windows() -> (Vec<(String, isize, String)>, Option<String>, Opti
         } else {
             let mut pid = 0u32;
             GetWindowThreadProcessId(fg, Some(&mut pid));
-            if pid == 0 || pid == ctx.self_pid {
+            if pid == 0 {
                 (None, None)
+            } else if pid == ctx.self_pid {
+                let mut cls_buf = [0u16; 64];
+                let clen = GetClassNameW(fg, &mut cls_buf);
+                let cls = if clen > 0 {
+                    String::from_utf16_lossy(&cls_buf[..clen as usize])
+                } else {
+                    String::new()
+                };
+                if cls == "LilyLandDashboard" {
+                    (
+                        crate::services::process_exe_full_path(pid).map(|p| exe_key(&p)),
+                        Some(fg.0 as isize),
+                    )
+                } else {
+                    (None, None)
+                }
             } else {
                 (
                     crate::services::process_exe_full_path(pid).map(|p| exe_key(&p)),
@@ -908,6 +933,17 @@ mod tests {
         assert_eq!(app_label_from_path("日本語"), "日本語");
         assert_eq!(app_label_from_path("éaé"), "Éaé");
         assert_eq!(app_label_from_path("C:\\Apps\\café.exe"), "Café");
+        assert_eq!(app_label_from_path("C:\\Program Files\\Lily-Land\\lily-land.exe"), "Lily-Land");
+    }
+
+    #[test]
+    fn allow_window_class_permits_dashboard_only_for_self_pid() {
+        assert!(allow_window_class("LilyLandDashboard", true));
+        assert!(!allow_window_class("LilyLandIsland", true));
+        assert!(!allow_window_class("LilyLandDock", true));
+        assert!(!allow_window_class("", true));
+        assert!(allow_window_class("Chrome_WidgetWin_1", false));
+        assert!(!allow_window_class("Shell_TrayWnd", false));
     }
 
     #[test]
