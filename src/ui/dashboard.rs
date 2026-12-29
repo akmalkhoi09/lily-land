@@ -1,10 +1,11 @@
 use super::renderer::{color, inset};
 use super::wide;
-use crate::config::{config_path, sync_windows_autostart, AppConfig, IslandStyle};
+use crate::config::{cache_dir, config_path, sync_windows_autostart, AppConfig, IslandStyle};
 use crate::events::{AppEvent, MediaSnapshot, PlaybackStatus};
 use crate::services::notifications::NotificationAccessState;
 use crate::services::prayer::myquran::{self, CityOption};
 use crate::services::prayer::next_prayer_status;
+use crate::services::updater::{self, ReleaseInfo};
 use crate::services::weather::{self, WeatherState};
 use crate::state::PrayerLoadState;
 use chrono::Local;
@@ -74,6 +75,8 @@ pub const DASH_ERROR_TEXT: u32 = 0xC5221F;
 
 const SIDEBAR_W: f32 = 224.0;
 const WM_DASH_CITY_RESULTS: u32 = WM_APP + 61;
+const WM_DASH_UPDATE_CHECK: u32 = WM_APP + 62;
+const WM_DASH_UPDATE_DOWNLOAD: u32 = WM_APP + 63;
 const MAX_INPUT_CHARS: usize = 120;
 const CF_UNICODETEXT: u32 = 13;
 
@@ -189,6 +192,19 @@ enum DashAction {
     RefreshNotificationAccess,
     OpenPackagingFolder,
     OpenConfigFile,
+    CheckUpdate,
+    InstallUpdate,
+}
+
+#[derive(Debug, Clone)]
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate,
+    Available(ReleaseInfo),
+    Downloading(String),
+    ReadyToInstall { version: String, path: std::path::PathBuf },
+    Error(String),
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +244,7 @@ struct DashboardState {
     app_tx: Sender<AppEvent>,
     status_note: Option<(String, bool)>,
     city_search: CitySearchState,
+    update_state: UpdateState,
 
     d2d_factory: ID2D1Factory,
     dwrite_factory: IDWriteFactory,
@@ -574,6 +591,7 @@ pub fn open_dashboard(snapshot: DashboardSnapshot, app_tx: Sender<AppEvent>) {
         app_tx,
         status_note: None,
         city_search: CitySearchState::Idle,
+        update_state: UpdateState::Idle,
         d2d_factory,
         dwrite_factory,
         rt: None,
@@ -982,6 +1000,63 @@ impl DashboardState {
             DashAction::OpenConfigFile => {
                 return Some(config_path().to_string_lossy().into_owned());
             }
+            DashAction::CheckUpdate => {
+                if matches!(self.update_state, UpdateState::Checking | UpdateState::Downloading(_)) {
+                    return None;
+                }
+                self.page = DashPage::Guide;
+                self.scroll_y = 0.0;
+                self.update_state = UpdateState::Checking;
+                let hwnd_raw = self.hwnd.0 as isize;
+                thread::spawn(move || {
+                    let res = updater::check_latest_release();
+                    let ptr = Box::into_raw(Box::new(res)) as isize;
+                    unsafe {
+                        if PostMessageW(
+                            HWND(hwnd_raw as *mut _),
+                            WM_DASH_UPDATE_CHECK,
+                            WPARAM(0),
+                            LPARAM(ptr),
+                        )
+                        .is_err()
+                        {
+                            drop(Box::from_raw(ptr as *mut Result<Option<ReleaseInfo>, String>));
+                        }
+                    }
+                });
+            }
+            DashAction::InstallUpdate => {
+                match self.update_state.clone() {
+                    UpdateState::ReadyToInstall { path, .. } => {
+                        return Some(path.to_string_lossy().into_owned());
+                    }
+                    UpdateState::Available(info) => {
+                        let ver = info.version.clone();
+                        self.update_state = UpdateState::Downloading(ver.clone());
+                        let hwnd_raw = self.hwnd.0 as isize;
+                        let cache_root = cache_dir();
+                        thread::spawn(move || {
+                            let res = updater::download_and_verify_installer(&cache_root, &info);
+                            let ptr = Box::into_raw(Box::new((ver, res))) as isize;
+                            unsafe {
+                                if PostMessageW(
+                                    HWND(hwnd_raw as *mut _),
+                                    WM_DASH_UPDATE_DOWNLOAD,
+                                    WPARAM(0),
+                                    LPARAM(ptr),
+                                )
+                                .is_err()
+                                {
+                                    drop(Box::from_raw(
+                                        ptr as *mut (String, Result<std::path::PathBuf, String>),
+                                    ));
+                                }
+                            }
+                        });
+                    }
+                    _ => {}
+                }
+            }
         }
         None
     }
@@ -1201,8 +1276,16 @@ impl DashboardState {
             );
         }
 
+        let ver_text = format!("v{}", updater::current_version());
         self.draw_text(rt, "Lily-Land", &self.fmt_brand, D2D_RECT_F { left: 64.0, top: 22.0, right: SIDEBAR_W - 12.0, bottom: 42.0 }, brush, DASH_INK);
-        self.draw_text(rt, "v0.1.0", &self.fmt_meta, D2D_RECT_F { left: 64.0, top: 40.0, right: SIDEBAR_W - 12.0, bottom: 56.0 }, brush, DASH_INK_SECONDARY);
+        let ver_rect = D2D_RECT_F { left: 64.0, top: 40.0, right: SIDEBAR_W - 12.0, bottom: 56.0 };
+        self.draw_text(rt, &ver_text, &self.fmt_meta, ver_rect, brush, DASH_INK_SECONDARY);
+        self.hits.push(HitItem {
+            rect: ver_rect,
+            action: DashAction::CheckUpdate,
+            is_sidebar: true,
+            is_text: false,
+        });
 
         let mut y = 78.0;
         for page in DashPage::ALL {
@@ -1745,6 +1828,66 @@ impl DashboardState {
         self.draw_heading(rt, brush, "Panduan", x, y, w);
         y += 42.0;
 
+        let upd_h = 72.0;
+        self.draw_card_box(rt, brush, x, y, w, upd_h);
+        let cur_ver = updater::current_version();
+        let (upd_sub, upd_color, btn_label, btn_primary, btn_action) = match &self.update_state {
+            UpdateState::Idle => (
+                format!("Versi terpasang: v{cur_ver}. Cek rilis terbaru di GitHub."),
+                DASH_INK_SECONDARY,
+                "Cek Update",
+                false,
+                DashAction::CheckUpdate,
+            ),
+            UpdateState::Checking => (
+                format!("Memeriksa pembaruan untuk v{cur_ver}..."),
+                DASH_INK_SECONDARY,
+                "Memeriksa...",
+                false,
+                DashAction::CheckUpdate,
+            ),
+            UpdateState::UpToDate => (
+                format!("Lily-Land sudah versi terbaru (v{cur_ver})."),
+                DASH_SUCCESS,
+                "Cek Lagi",
+                false,
+                DashAction::CheckUpdate,
+            ),
+            UpdateState::Available(info) => (
+                format!("Tersedia v{} (terpasang: v{cur_ver}). Siap diunduh & dipasang.", info.version),
+                DASH_PRIMARY,
+                "Unduh & Install",
+                true,
+                DashAction::InstallUpdate,
+            ),
+            UpdateState::Downloading(ver) => (
+                format!("Mengunduh & memverifikasi SHA-256 v{ver}..."),
+                DASH_INK_SECONDARY,
+                "Mengunduh...",
+                false,
+                DashAction::InstallUpdate,
+            ),
+            UpdateState::ReadyToInstall { version, .. } => (
+                format!("Installer v{version} terverifikasi dan siap dijalankan."),
+                DASH_SUCCESS,
+                "Jalankan Setup",
+                true,
+                DashAction::InstallUpdate,
+            ),
+            UpdateState::Error(err) => (
+                err.clone(),
+                DASH_ERROR_TEXT,
+                "Coba Lagi",
+                false,
+                DashAction::CheckUpdate,
+            ),
+        };
+        self.draw_text(rt, "Pembaruan Aplikasi", &self.fmt_row_title, D2D_RECT_F { left: x + 16.0, top: y + 12.0, right: x + w - 166.0, bottom: y + 34.0 }, brush, DASH_INK);
+        self.draw_text(rt, &upd_sub, &self.fmt_row_sub, D2D_RECT_F { left: x + 16.0, top: y + 35.0, right: x + w - 166.0, bottom: y + 58.0 }, brush, upd_color);
+        let upd_btn = D2D_RECT_F { left: x + w - 154.0, top: y + 20.0, right: x + w - 16.0, bottom: y + 52.0 };
+        self.draw_button_pill(rt, brush, upd_btn, btn_label, btn_primary, btn_action);
+        y += upd_h + 12.0;
+
         let items = [
             ("Buka Otomatis & Pintasan", "Arahkan kursor ke Island untuk langsung membuka Kalender (atau Musik saat lagu diputar). Tekan Win+Alt+I untuk toggle manual, Tab untuk berpindah tombol, Enter atau Space untuk memilih, dan Esc untuk menutup."),
             ("Navigasi Ikon & Tab Musik Dinamis", "Gunakan bar ikon di bawah Island untuk berpindah Kalender, Sholat, Fokus, Cuaca, Notifikasi, dan Kontrol. Tab Musik muncul otomatis di paling kiri hanya saat ada media yang sedang diputar."),
@@ -2249,6 +2392,55 @@ unsafe extern "system" fn dash_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
                         }
                     }
                 });
+            }
+            return LRESULT(0);
+        }
+        WM_DASH_UPDATE_CHECK => {
+            let ptr = lparam.0 as *mut Result<Option<ReleaseInfo>, String>;
+            if !ptr.is_null() {
+                let res = *Box::from_raw(ptr);
+                DASH_STATE.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(s) = b.as_mut() {
+                            s.update_state = match res {
+                                Ok(Some(info)) => UpdateState::Available(info),
+                                Ok(None) => UpdateState::UpToDate,
+                                Err(err) => UpdateState::Error(err),
+                            };
+                            s.paint();
+                        }
+                    }
+                });
+            }
+            return LRESULT(0);
+        }
+        WM_DASH_UPDATE_DOWNLOAD => {
+            let ptr = lparam.0 as *mut (String, Result<std::path::PathBuf, String>);
+            if !ptr.is_null() {
+                let (version, res) = *Box::from_raw(ptr);
+                let pending_shell = DASH_STATE.with(|c| {
+                    if let Ok(mut b) = c.try_borrow_mut() {
+                        if let Some(s) = b.as_mut() {
+                            let launch = match res {
+                                Ok(path) => {
+                                    let p = path.to_string_lossy().into_owned();
+                                    s.update_state = UpdateState::ReadyToInstall { version, path };
+                                    Some(p)
+                                }
+                                Err(err) => {
+                                    s.update_state = UpdateState::Error(err);
+                                    None
+                                }
+                            };
+                            s.paint();
+                            return launch;
+                        }
+                    }
+                    None
+                });
+                if let Some(target) = pending_shell {
+                    open_shell_target(hwnd, &target);
+                }
             }
             return LRESULT(0);
         }

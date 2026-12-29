@@ -6,6 +6,7 @@ pub mod lyrics;
 pub mod notifications;
 pub mod prayer;
 pub mod smtc;
+pub mod updater;
 pub mod weather;
 
 use std::fs::{self, File};

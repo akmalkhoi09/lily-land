@@ -30,9 +30,6 @@ jobs:
       - name: Run unit tests
         run: cargo test -- --test-threads=1
 
-      - name: Build release binary
-        run: cargo build --release
-
       - name: Resolve release metadata
         id: meta
         shell: pwsh
@@ -41,6 +38,11 @@ jobs:
           $ver = $tag.TrimStart('v')
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build release binary
+        env:
+          LILY_LAND_VERSION: ${{ steps.meta.outputs.ver }}
+        run: cargo build --release
 
       - name: Build Inno Setup installer
         shell: pwsh

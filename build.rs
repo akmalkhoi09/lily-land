@@ -7,6 +7,7 @@ fn main() {
     println!("cargo:rerun-if-changed={manifest_rel}");
     println!("cargo:rerun-if-changed={rc_rel}");
     println!("cargo:rerun-if-changed={ico_rel}");
+    println!("cargo:rerun-if-env-changed=LILY_LAND_VERSION");
 
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
