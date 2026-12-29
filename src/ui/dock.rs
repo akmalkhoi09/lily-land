@@ -1752,6 +1752,27 @@ fn hit_status_part(hits: &[(D2D_RECT_F, StatusPart)], x: f32, y: f32) -> Option<
         .map(|(_, p)| *p)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PopupClickAction {
+    Open,
+    Close,
+    Ignore,
+}
+
+fn decide_popup_click(
+    open_now: Option<NativePopupKind>,
+    last_seen_match_age: Option<Duration>,
+    expected: NativePopupKind,
+) -> PopupClickAction {
+    if open_now == Some(expected) {
+        PopupClickAction::Close
+    } else if last_seen_match_age.is_some_and(|age| age <= Duration::from_millis(350)) {
+        PopupClickAction::Ignore
+    } else {
+        PopupClickAction::Open
+    }
+}
+
 enum LeftClickPlan {
     Launch(String),
     ToggleSingle(isize, bool),
@@ -1765,6 +1786,7 @@ enum LeftClickPlan {
     },
     StatusOpenTab(ExpandedTab),
     StatusCmd(ControlCommand),
+    CloseNativePopup(&'static str),
     None,
 }
 
@@ -2116,18 +2138,28 @@ unsafe extern "system" fn dock_wnd_proc(
                     let plan = match sp {
                         StatusPart::TrayOverflow => {
                             let expected = NativePopupKind::TrayOverflow;
-                            let recently_open = foreground_native_popup() == Some(expected)
-                                || dw.last_popup_seen.is_some_and(|(k, t)| {
-                                    k == expected && t.elapsed() <= Duration::from_millis(350)
-                                });
-                            if recently_open {
-                                dw.last_popup_seen = None;
-                                LeftClickPlan::None
-                            } else {
-                                LeftClickPlan::StatusCmd(ControlCommand::ToggleTrayOverflow {
-                                    anchor_x: anchor.x,
-                                    dock_top: anchor.y,
-                                })
+                            let open_now = foreground_native_popup();
+                            let match_age = dw
+                                .last_popup_seen
+                                .filter(|(k, _)| *k == expected)
+                                .map(|(_, t)| t.elapsed());
+                            match decide_popup_click(open_now, match_age, expected) {
+                                PopupClickAction::Close => {
+                                    dw.last_popup_seen = None;
+                                    LeftClickPlan::CloseNativePopup(
+                                        "TopLevelWindowForOverflowXamlIsland",
+                                    )
+                                }
+                                PopupClickAction::Ignore => {
+                                    dw.last_popup_seen = None;
+                                    LeftClickPlan::None
+                                }
+                                PopupClickAction::Open => {
+                                    LeftClickPlan::StatusCmd(ControlCommand::ToggleTrayOverflow {
+                                        anchor_x: anchor.x,
+                                        dock_top: anchor.y,
+                                    })
+                                }
                             }
                         }
                         StatusPart::Wifi
@@ -2135,18 +2167,26 @@ unsafe extern "system" fn dock_wnd_proc(
                         | StatusPart::Volume
                         | StatusPart::Battery => {
                             let expected = NativePopupKind::QuickSettings;
-                            let recently_open = foreground_native_popup() == Some(expected)
-                                || dw.last_popup_seen.is_some_and(|(k, t)| {
-                                    k == expected && t.elapsed() <= Duration::from_millis(350)
-                                });
-                            if recently_open {
-                                dw.last_popup_seen = None;
-                                LeftClickPlan::None
-                            } else {
-                                LeftClickPlan::StatusCmd(ControlCommand::ToggleQuickSettings {
-                                    anchor_x: anchor.x,
-                                    dock_top: anchor.y,
-                                })
+                            let open_now = foreground_native_popup();
+                            let match_age = dw
+                                .last_popup_seen
+                                .filter(|(k, _)| *k == expected)
+                                .map(|(_, t)| t.elapsed());
+                            match decide_popup_click(open_now, match_age, expected) {
+                                PopupClickAction::Close => {
+                                    dw.last_popup_seen = None;
+                                    LeftClickPlan::CloseNativePopup("ControlCenterWindow")
+                                }
+                                PopupClickAction::Ignore => {
+                                    dw.last_popup_seen = None;
+                                    LeftClickPlan::None
+                                }
+                                PopupClickAction::Open => {
+                                    LeftClickPlan::StatusCmd(ControlCommand::ToggleQuickSettings {
+                                        anchor_x: anchor.x,
+                                        dock_top: anchor.y,
+                                    })
+                                }
                             }
                         }
                         StatusPart::Clock => LeftClickPlan::StatusOpenTab(ExpandedTab::Calendar),
@@ -2186,6 +2226,9 @@ unsafe extern "system" fn dock_wnd_proc(
                     if let Some(tx) = app_tx {
                         let _ = tx.send(AppEvent::DockControlCommand(cmd));
                     }
+                }
+                LeftClickPlan::CloseNativePopup(cls) => {
+                    crate::services::controls::close_native_popup(cls);
                 }
                 LeftClickPlan::None => {}
             }
@@ -2321,4 +2364,45 @@ unsafe extern "system" fn dock_wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decide_popup_click_closes_when_open_ignores_recent_dismiss_and_opens_otherwise() {
+        assert_eq!(
+            decide_popup_click(
+                Some(NativePopupKind::QuickSettings),
+                Some(Duration::from_millis(50)),
+                NativePopupKind::QuickSettings,
+            ),
+            PopupClickAction::Close
+        );
+        assert_eq!(
+            decide_popup_click(
+                None,
+                Some(Duration::from_millis(100)),
+                NativePopupKind::TrayOverflow,
+            ),
+            PopupClickAction::Ignore
+        );
+        assert_eq!(
+            decide_popup_click(
+                None,
+                Some(Duration::from_millis(500)),
+                NativePopupKind::TrayOverflow,
+            ),
+            PopupClickAction::Open
+        );
+        assert_eq!(
+            decide_popup_click(
+                Some(NativePopupKind::QuickSettings),
+                Some(Duration::from_millis(500)),
+                NativePopupKind::TrayOverflow,
+            ),
+            PopupClickAction::Open
+        );
+    }
 }

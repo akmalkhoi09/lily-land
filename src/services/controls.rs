@@ -494,6 +494,25 @@ fn toggle_tray_overflow(anchor_x: i32, dock_top: i32) {
 }
 
 #[cfg(windows)]
+pub fn close_native_popup(target_class: &str) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_LWIN};
+
+    if !is_foreground_class(target_class) {
+        return;
+    }
+    if target_class == "ControlCenterWindow" {
+        if !conflicting_modifiers_down() {
+            send_key_combo(&[VK_LWIN.0, b'A' as u16]);
+        }
+    } else {
+        send_key_combo(&[VK_ESCAPE.0]);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn close_native_popup(_target_class: &str) {}
+
+#[cfg(windows)]
 fn device_active_capture_app(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
     use windows::core::Interface;
     use windows::Win32::Foundation::S_OK;
